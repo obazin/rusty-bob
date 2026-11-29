@@ -164,15 +164,16 @@ enum Command {
         repository: Option<PathBuf>,
     },
     /// Hotspots (depended on and frequently changed), complexity hotspots
-    /// (complex and frequently changed) and hidden coupling (changed together
-    /// without depending on each other), from the source files of a directory
-    /// and its git history.
+    /// (complex and frequently changed), typing hotspots (weakly typed,
+    /// depended on and frequently changed) and hidden coupling (changed
+    /// together without depending on each other), from the source files of a
+    /// directory and its git history.
     Insights {
         directory: PathBuf,
         /// A git log to use instead of running git in the directory; `-` for standard input.
         #[arg(long)]
         log: Option<PathBuf>,
-        /// Number of hotspots, complexity hotspots and hidden couplings listed.
+        /// Number of entries listed in each hotspot ranking and in hidden couplings.
         #[arg(long, default_value_t = 20)]
         top: usize,
         /// Pairs changed together in fewer commits are not reported.
@@ -262,6 +263,7 @@ fn main() -> Result<()> {
             insights.hotspots.truncate(top);
             insights.complexity_hotspots.truncate(top);
             insights.worst_function_hotspots.truncate(top);
+            insights.typing_hotspots.truncate(top);
             insights.hidden_couplings.truncate(top);
             print_json(&insights)
         }

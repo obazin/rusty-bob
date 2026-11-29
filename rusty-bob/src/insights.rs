@@ -1,7 +1,8 @@
-//! Insights from combining the dependency graph and function complexity with
-//! change history: hotspots (depended on and frequently changed), complexity
-//! hotspots (complex and frequently changed) and hidden coupling (changed
-//! together without depending on each other).
+//! Insights from combining the dependency graph, function complexity and
+//! signature typing with change history: hotspots (depended on and frequently
+//! changed), complexity hotspots (complex and frequently changed), typing
+//! hotspots (weakly typed, depended on and frequently changed) and hidden
+//! coupling (changed together without depending on each other).
 
 use std::collections::{HashMap, HashSet};
 
@@ -11,6 +12,7 @@ use crate::analysis::FileAnalysis;
 use crate::commits::{FileChange, co_occurrence, keep_existing, without_large_commits};
 use crate::complexity_report::file_complexities;
 use crate::resolution::Resolution;
+use crate::typing_report::file_typings;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InsightOptions {
@@ -40,6 +42,8 @@ pub struct Insights {
     /// the file's most complex function, which singles out tangled code
     /// whatever the file's size.
     pub worst_function_hotspots: Vec<ComplexityHotspot>,
+    /// Highest `score` first.
+    pub typing_hotspots: Vec<TypingHotspot>,
     /// Most often changed together first.
     pub hidden_couplings: Vec<HiddenCoupling>,
     /// Commits touching at least one source file of the tree.
@@ -82,6 +86,25 @@ pub struct ComplexityHotspot {
     pub total_score: usize,
     /// `changes × maximum_cyclomatic_complexity`.
     pub worst_function_score: usize,
+}
+
+/// A weakly typed file that other files depend on and that keeps changing:
+/// when its signatures change, nothing checks that its callers still match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TypingHotspot {
+    pub path: String,
+    /// Commits that changed it.
+    pub changes: usize,
+    /// Public parameter and return slots without a type.
+    pub public_missing: usize,
+    /// Public slots with `Any`, `any`, `Object` or `dyn Any`.
+    pub public_dynamic: usize,
+    /// Distinct files using it directly, as in the report's typing ranking.
+    pub dependents: usize,
+    /// `(public_missing + public_dynamic) × dependents`, as in the report.
+    pub penalty: usize,
+    /// `changes × penalty`.
+    pub score: usize,
 }
 
 /// Two files changed together repeatedly although neither depends on the
@@ -191,6 +214,29 @@ pub fn insights(
             .then_with(|| first.path.cmp(&second.path))
     });
 
+    let mut typing_hotspots: Vec<TypingHotspot> = file_typings(resolution, analyses)
+        .into_iter()
+        .filter_map(|file| {
+            let changes = change_counts.get(file.path.as_str()).copied().unwrap_or(0);
+            (changes > 0).then(|| TypingHotspot {
+                score: changes * file.penalty,
+                changes,
+                public_missing: file.public_missing,
+                public_dynamic: file.public_dynamic,
+                dependents: file.dependents,
+                penalty: file.penalty,
+                path: file.path,
+            })
+        })
+        .collect();
+    typing_hotspots.sort_by(|first, second| {
+        second
+            .score
+            .cmp(&first.score)
+            .then_with(|| second.penalty.cmp(&first.penalty))
+            .then_with(|| first.path.cmp(&second.path))
+    });
+
     let small_change_counts = count_changes(&small_source_changes);
     let mut hidden_couplings: Vec<HiddenCoupling> = co_occurrence(&small_source_changes)
         .into_iter()
@@ -221,6 +267,7 @@ pub fn insights(
         hotspots,
         complexity_hotspots,
         worst_function_hotspots,
+        typing_hotspots,
         hidden_couplings,
         commit_count: commits.len(),
         large_commit_count: commits
@@ -357,6 +404,54 @@ mod tests {
             "core"
         );
         assert_eq!(insights.commit_count, 4);
+    }
+
+    #[test]
+    fn typing_hotspots_weigh_the_typing_penalty_by_changes() {
+        let analyses: Vec<FileAnalysis> = [
+            // Two weak public slots.
+            ("api.py", "def fetch(url): ..."),
+            // One weak public slot.
+            ("models.py", "def load(path) -> None: ..."),
+            // Weak, but nothing depends on it.
+            ("main.py", "def run(argv): ..."),
+            ("typed.py", "def parse(text: str) -> int: ..."),
+        ]
+        .into_iter()
+        .map(|(path, source_code)| analyze_file(Language::Python, source_code.as_bytes(), path))
+        .collect();
+        let resolution = Resolution {
+            dependencies: vec![
+                Dependency::new("main.py", "api.py", DependencyKind::Import),
+                Dependency::new("main.py", "models.py", DependencyKind::Import),
+                Dependency::new("api.py", "models.py", DependencyKind::Import),
+                Dependency::new("typed.py", "models.py", DependencyKind::Import),
+                Dependency::new("main.py", "typed.py", DependencyKind::Import),
+            ],
+            ..Resolution::default()
+        };
+        let changes = history(&[
+            ("1", &["api.py", "main.py", "typed.py"]),
+            ("2", &["api.py", "main.py"]),
+            ("3", &["api.py"]),
+            ("4", &["models.py"]),
+        ]);
+        let insights = insights(&resolution, &analyses, &changes, &InsightOptions::default());
+        let ranking: Vec<(&str, usize, usize, usize)> = insights
+            .typing_hotspots
+            .iter()
+            .map(|hotspot| {
+                (
+                    hotspot.path.as_str(),
+                    hotspot.changes,
+                    hotspot.penalty,
+                    hotspot.score,
+                )
+            })
+            .collect();
+        // `api.py`: 2 weak slots × 1 dependent, changed 3 times; `models.py`:
+        // 1 × 3 dependents, changed once. `main.py` has no dependents, `typed.py` no weak slot.
+        assert_eq!(ranking, [("api.py", 3, 2, 6), ("models.py", 1, 3, 3)]);
     }
 
     #[test]

@@ -11,7 +11,7 @@
 //!   packages, ranks functions and files by cyclomatic and cognitive complexity, and files by weak typing × dependents.
 //! - [`dependency_graph`] gives the file graph with coupling flags and a seeded layout.
 //! - [`commits`] measures change frequency and co-change from `git log`.
-//! - [`insights`] combines them with history: hotspots, complexity hotspots and hidden coupling.
+//! - [`insights`] combines them with history: hotspots, complexity hotspots, typing hotspots and hidden coupling.
 
 mod algorithms;
 mod analysis;
@@ -37,7 +37,7 @@ pub use complexity_report::{
 pub use dependency::{Dependency, DependencyKind};
 pub use graph::{DependencyGraph, GraphEdge, GraphNode, dependency_graph};
 pub use insights::{
-    ComplexityHotspot, HiddenCoupling, Hotspot, InsightOptions, Insights, insights,
+    ComplexityHotspot, HiddenCoupling, Hotspot, InsightOptions, Insights, TypingHotspot, insights,
 };
 pub use language::analyze_file;
 pub use report::{
