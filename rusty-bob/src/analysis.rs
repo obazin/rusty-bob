@@ -104,7 +104,7 @@ pub enum Weakness {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EscapeHatch {
     pub line: usize,
-    /// `cast`, `type: ignore`, `as any`, `non-null assertion`, `ts-ignore`,
+    /// `cast`, `type: ignore`, `as any`, `ts-ignore`,
     /// `ts-expect-error`, `ts-nocheck`, `reference cast`, `unchecked`, `transmute`.
     pub kind: String,
 }

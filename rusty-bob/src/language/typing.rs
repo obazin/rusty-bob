@@ -307,7 +307,8 @@ declare function legacy(input: string);
         );
         assert_eq!(
             hatches(&metrics),
-            ["as any", "ts-ignore", "non-null assertion"]
+            // `value!` is about nullability: not an escape hatch.
+            ["as any", "ts-ignore"]
         );
     }
 

@@ -550,7 +550,7 @@ fn exported_names(program: Node, source_code: &[u8]) -> Vec<String> {
     names
 }
 
-/// `as any`, `<any>value`, `value!`, and `@ts-ignore`, `@ts-expect-error`, `@ts-nocheck` comments.
+/// `as any`, `<any>value`, and `@ts-ignore`, `@ts-expect-error`, `@ts-nocheck` comments.
 fn escape_hatch(node: Node, source_code: &[u8]) -> Option<&'static str> {
     match node.kind() {
         // `value as any`: the type follows the expression; `<any>value`: it is
@@ -565,7 +565,6 @@ fn escape_hatch(node: Node, source_code: &[u8]) -> Option<&'static str> {
             (written.kind() == "predefined_type" && node_text(written, source_code) == "any")
                 .then_some("as any")
         }
-        "non_null_expression" => Some("non-null assertion"),
         "comment" => {
             let text = node_text(node, source_code);
             ["ts-ignore", "ts-expect-error", "ts-nocheck"]
