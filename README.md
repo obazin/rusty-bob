@@ -30,14 +30,14 @@ git -C path/to/repository log --name-only --pretty=format:"commit %H" | cargo ru
 
 ## How imports are resolved
 
-Resolution works from file paths and declarations only; no build configuration (`Cargo.toml`, `tsconfig.json`, `sys.path`, Maven or Gradle source sets) is read.
+Resolution works from file paths and declarations, plus the path aliases of `tsconfig.json`/`jsconfig.json` files; no other build configuration (`Cargo.toml`, `sys.path`, Maven or Gradle source sets) is read.
 
 - **Python**: relative imports start from the importing file's package. Absolute imports match modules under any directory that could be a source root (the tree root, `src/`, …), preferring roots that contain the importing file. `from package import name` resolves to `package/name.py` when `name` is a submodule, else to the package itself.
 - **Java**: fully qualified names come from `package` declarations and top-level types, so any source layout works. `import a.b.*` links to every file of package `a.b`. Type usages resolve through single-type imports, then the file's own package, then on-demand imports.
-- **JavaScript and TypeScript**: relative specifiers follow Node and TypeScript lookup (`./x` → `x.ts`, `x.tsx`, …, `x/index.ts`; `./x.js` → `x.ts`), and bundler suffixes such as `?raw` are ignored. Bare specifiers are packages.
+- **JavaScript and TypeScript**: relative specifiers follow Node and TypeScript lookup (`./x` → `x.ts`, `x.tsx`, …, `x/index.ts`; `./x.js` → `x.ts`), and bundler suffixes such as `?raw` are ignored. Bare specifiers go through the path aliases of the nearest `tsconfig*.json` or `jsconfig.json`: `compilerOptions.paths`, and `baseUrl`, following relative `extends` (including SvelteKit's generated `.svelte-kit/tsconfig.json`). A directory with a `svelte.config.*` also gets SvelteKit's `$lib` → `src/lib` when no configuration maps it, so a fresh clone works too. Anything else is a package.
 - **Rust**: a crate is a `src/` directory holding `lib.rs` or `main.rs`, named after the directory above it (`core-lib` → `core_lib`). Paths resolve through `crate::`, `self::`, `super::` (inline `mod` blocks taken into account), child modules and the tree's crates. Type usages resolve through `use` declarations, glob imports and qualified paths.
 
-Known limits: path aliases (`tsconfig.json` `paths`, SvelteKit's `$lib`, webpack aliases) show up as external packages; Rust crates whose Cargo name differs from their directory are not found by name; `mod x;` declarations are not counted as dependencies; `.svelte`, `.vue`, `.jsx`, `.tsx` and `.mjs` files are resolved as targets but not analysed.
+Known limits: aliases defined only in bundler configuration (Vite `resolve.alias`, webpack, SvelteKit `kit.alias`) and `extends` of package presets (`@tsconfig/svelte`) are not read, so such aliases show up as external packages; Rust crates whose Cargo name differs from their directory are not found by name; `mod x;` declarations are not counted as dependencies; `.svelte`, `.vue`, `.jsx`, `.tsx` and `.mjs` files are resolved as targets but not analysed.
 
 ## Differences from tech-debt-insights
 

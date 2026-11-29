@@ -1,11 +1,13 @@
 //! Resolution of imports and type usages to the files that define them.
 //!
-//! Every rule here is a heuristic over file paths and declarations: no build
-//! configuration (`Cargo.toml`, `tsconfig.json`, `sys.path`, Maven source sets)
+//! Every rule here is a heuristic over file paths and declarations, plus the
+//! JavaScript/TypeScript path aliases the caller passes in [`ResolutionOptions`].
+//! No other build configuration (`Cargo.toml`, `sys.path`, Maven source sets)
 //! is read. What cannot be matched to a file in the analysed tree is reported
 //! as external (a package outside it) or unresolved (it looks local but no
 //! file matches), never guessed.
 
+mod aliases;
 mod java;
 mod javascript;
 mod python;
@@ -18,6 +20,20 @@ use serde::Serialize;
 use crate::analysis::{FileAnalysis, ImportPath, TypeUsage};
 use crate::dependency::{Dependency, DependencyKind};
 use crate::language::Language;
+
+pub use aliases::{
+    PathAliases, PathMapping, TypeScriptConfig, TypeScriptConfigError, parse_typescript_config,
+    path_aliases,
+};
+
+/// Configuration that file layout alone cannot reveal.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ResolutionOptions {
+    /// JavaScript/TypeScript path aliases, e.g. from [`path_aliases`]. SvelteKit's
+    /// `$lib` is added for any directory holding a `svelte.config.*` that does
+    /// not map it already.
+    pub path_aliases: Vec<PathAliases>,
+}
 
 /// File-to-file dependencies of a source tree, plus what stayed outside it.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
@@ -62,7 +78,11 @@ enum PathResolution {
 /// `known_paths` lists every file of the tree, analysed or not (a JavaScript
 /// import of `./styles.css` resolves to that file); the analysed paths are
 /// always included. All paths are relative with `/` separators.
-pub fn resolve_dependencies(analyses: &[FileAnalysis], known_paths: &[String]) -> Resolution {
+pub fn resolve_dependencies(
+    analyses: &[FileAnalysis],
+    known_paths: &[String],
+    options: &ResolutionOptions,
+) -> Resolution {
     let known: HashSet<&str> = known_paths
         .iter()
         .map(String::as_str)
@@ -70,7 +90,8 @@ pub fn resolve_dependencies(analyses: &[FileAnalysis], known_paths: &[String]) -
         .collect();
     let python = python::PythonResolver::new(&known);
     let java = java::JavaResolver::new(analyses);
-    let javascript = javascript::JavaScriptResolver::new(&known);
+    let path_aliases = aliases::with_sveltekit_defaults(&options.path_aliases, &known);
+    let javascript = javascript::JavaScriptResolver::new(&known, &path_aliases);
     let rust = rust::RustResolver::new(&known, analyses);
 
     let resolve_path = |analysis: &FileAnalysis, path: &ImportPath| match analysis.language {
@@ -157,6 +178,29 @@ fn join<'a>(directory: &str, segments: impl IntoIterator<Item = &'a str>) -> Str
         joined.push_str(segment);
     }
     joined
+}
+
+/// Resolves `.` and `..` segments; `None` if the path climbs above the root.
+fn normalize(path: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// Whether `directory` (`""` for the tree root) contains `path`.
+fn encloses(directory: &str, path: &str) -> bool {
+    directory.is_empty()
+        || path
+            .strip_prefix(directory)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// The directory a relative import starts from: level 1 is the importing

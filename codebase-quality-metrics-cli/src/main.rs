@@ -1,6 +1,7 @@
 //! Thin I/O shell around the `codebase-quality-metrics` library: walks a
 //! directory or reads a git log, calls the pure functions, prints JSON.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -12,7 +13,8 @@ use codebase_quality_metrics::commits::{
     filter_changes,
 };
 use codebase_quality_metrics::{
-    FileAnalysis, Language, Resolution, analyze_file, create_report, dependency_graph,
+    FileAnalysis, Language, PathAliases, Resolution, ResolutionOptions, TypeScriptConfig,
+    analyze_file, create_report, dependency_graph, parse_typescript_config, path_aliases,
     resolve_dependencies,
 };
 use ignore::WalkBuilder;
@@ -108,7 +110,129 @@ struct ScannedDirectory {
 
 fn resolve_directory(directory: &Path) -> Result<Resolution> {
     let scanned = scan_directory(directory)?;
-    Ok(resolve_dependencies(&scanned.analyses, &scanned.paths))
+    let options = ResolutionOptions {
+        path_aliases: load_path_aliases(directory, &scanned.paths),
+    };
+    Ok(resolve_dependencies(
+        &scanned.analyses,
+        &scanned.paths,
+        &options,
+    ))
+}
+
+/// Aliases from every `tsconfig*.json` and `jsconfig.json` of the tree, one
+/// set per directory (`tsconfig.json` first when a directory has several).
+fn load_path_aliases(directory: &Path, paths: &[String]) -> Vec<PathAliases> {
+    let mut configurations: Vec<&String> = paths
+        .iter()
+        .filter(|path| {
+            let file_name = path.rsplit('/').next().unwrap_or(path);
+            file_name == "jsconfig.json"
+                || (file_name.starts_with("tsconfig") && file_name.ends_with(".json"))
+        })
+        .collect();
+    configurations.sort_by_key(|path| {
+        let (parent, file_name) = path.rsplit_once('/').unwrap_or(("", path));
+        (
+            parent.to_owned(),
+            file_name != "tsconfig.json",
+            file_name.to_owned(),
+        )
+    });
+
+    let mut all_aliases: Vec<PathAliases> = Vec::new();
+    for configuration in configurations {
+        let mut chain = Vec::new();
+        load_configuration_chain(directory, configuration, &mut chain, &mut HashSet::new());
+        let Some(aliases) = path_aliases(&chain) else {
+            continue;
+        };
+        match all_aliases
+            .iter_mut()
+            .find(|existing| existing.directory == aliases.directory)
+        {
+            Some(existing) => {
+                for mapping in aliases.mappings {
+                    if !existing
+                        .mappings
+                        .iter()
+                        .any(|known| known.pattern == mapping.pattern)
+                    {
+                        existing.mappings.push(mapping);
+                    }
+                }
+            }
+            None => all_aliases.push(aliases),
+        }
+    }
+    all_aliases
+}
+
+/// Reads `configuration` and, depth first, the files it `extends`, nearest
+/// first. Files are read from disk even when hidden or git-ignored (SvelteKit
+/// extends a generated `.svelte-kit/tsconfig.json`). Package presets
+/// (`"extends": "@tsconfig/svelte"`) are not followed.
+fn load_configuration_chain(
+    root: &Path,
+    configuration: &str,
+    chain: &mut Vec<(String, TypeScriptConfig)>,
+    visited: &mut HashSet<String>,
+) {
+    if !visited.insert(configuration.to_owned()) {
+        return;
+    }
+    let path = root.join(configuration);
+    let parsed = match fs::read_to_string(&path) {
+        Ok(text) => parse_typescript_config(&text),
+        Err(error) => {
+            eprintln!("warning: skipping {}: {error}", path.display());
+            return;
+        }
+    };
+    let parsed = match parsed {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("warning: skipping {}: {error}", path.display());
+            return;
+        }
+    };
+    let parents = parsed.extends.clone();
+    chain.push((configuration.to_owned(), parsed));
+    let directory = configuration
+        .rsplit_once('/')
+        .map_or("", |(parent, _)| parent);
+    for parent in parents {
+        if !(parent.starts_with("./") || parent.starts_with("../")) {
+            continue;
+        }
+        let Some(joined) = normalize_relative(&format!("{directory}/{parent}")) else {
+            eprintln!("warning: {configuration} extends {parent}, outside the analysed directory");
+            continue;
+        };
+        let candidates = [joined.clone(), format!("{joined}.json")];
+        match candidates
+            .into_iter()
+            .find(|candidate| root.join(candidate).is_file())
+        {
+            Some(found) => load_configuration_chain(root, &found, chain, visited),
+            None => eprintln!("warning: {configuration} extends {parent}, which was not found"),
+        }
+    }
+}
+
+/// Resolves `.` and `..` in a `/`-separated relative path; `None` above the root.
+fn normalize_relative(path: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
 }
 
 fn scan_directory(directory: &Path) -> Result<ScannedDirectory> {

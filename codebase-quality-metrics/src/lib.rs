@@ -4,7 +4,8 @@
 //! source code as bytes and git history as text, and get plain data back.
 //!
 //! - [`analyze_file`] records a file's imports, declared types and type usages with tree-sitter.
-//! - [`resolve_dependencies`] turns those into file-to-file dependencies, plus external and unresolved imports.
+//! - [`resolve_dependencies`] turns those into file-to-file dependencies, plus external and unresolved imports;
+//!   [`parse_typescript_config`] and [`path_aliases`] turn `tsconfig.json` files into the aliases it needs.
 //! - [`create_report`] ranks files by incoming/outgoing dependencies, finds cycles and lists external packages.
 //! - [`dependency_graph`] gives the file graph with coupling flags and a seeded layout.
 //! - [`commits`] measures change frequency and co-change from `git log`.
@@ -27,4 +28,8 @@ pub use report::{
     DependenciesReport, DependencyScore, DependencyStatistics, Direction, ExternalPackage,
     StatisticsGroup, create_report,
 };
-pub use resolution::{ExternalImport, Resolution, UnresolvedImport, resolve_dependencies};
+pub use resolution::{
+    ExternalImport, PathAliases, PathMapping, Resolution, ResolutionOptions, TypeScriptConfig,
+    TypeScriptConfigError, UnresolvedImport, parse_typescript_config, path_aliases,
+    resolve_dependencies,
+};

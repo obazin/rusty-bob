@@ -2,7 +2,8 @@
 
 use std::collections::HashSet;
 
-use super::{PathResolution, join, relative_base};
+use super::aliases::{PathAliases, best_mapping};
+use super::{PathResolution, encloses, join, normalize, relative_base};
 use crate::analysis::{FileAnalysis, ImportPath};
 
 /// Tried in order after the exact path: `./x` → `x.ts`, `x.tsx`, …, then `x/index.ts`, ….
@@ -18,37 +19,76 @@ const COMPILED_EXTENSIONS: [(&str, &[&str]); 4] = [
 
 pub(super) struct JavaScriptResolver<'a> {
     known: &'a HashSet<&'a str>,
+    path_aliases: &'a [PathAliases],
 }
 
 impl<'a> JavaScriptResolver<'a> {
-    pub(super) fn new(known: &'a HashSet<&'a str>) -> Self {
-        Self { known }
+    pub(super) fn new(known: &'a HashSet<&'a str>, path_aliases: &'a [PathAliases]) -> Self {
+        Self {
+            known,
+            path_aliases,
+        }
     }
 
-    /// Bare specifiers (`react`, `@scope/name/sub`) are packages; path aliases
-    /// from `tsconfig.json` are not read, so they come out as packages too.
+    /// Relative specifiers resolve from the importing file; bare ones through
+    /// the path aliases of the nearest enclosing configuration, else they are
+    /// packages (`react`, `@scope/name/sub`).
     pub(super) fn resolve(&self, file: &FileAnalysis, path: &ImportPath) -> PathResolution {
         if path.relative_level == 0 {
-            return match path.segments.as_slice() {
-                [] => PathResolution::Unresolved,
-                [scope, name, ..] if scope.starts_with('@') => {
-                    PathResolution::External(format!("{scope}/{name}"))
-                }
-                [package, ..] => PathResolution::External(package.clone()),
-            };
+            if let Some(resolution) = self.resolve_alias(file, path) {
+                return resolution;
+            }
+            return package(&path.segments);
         }
         let Some(target) = relative_base(&file.path, path.relative_level)
             .and_then(|base| normalize(&join(base, path.segments.iter().map(String::as_str))))
         else {
             return PathResolution::Unresolved;
         };
-        match candidates(&target)
-            .into_iter()
-            .find(|candidate| self.known.contains(candidate.as_str()))
-        {
+        match self.find(&target) {
             Some(found) => PathResolution::Files(vec![found]),
             None => PathResolution::Unresolved,
         }
+    }
+
+    /// `None` when no alias pattern matches. A matching pattern that leads to
+    /// no file is unresolved, except the catch-all `*` (from `baseUrl`), where
+    /// the specifier falls back to being a package, as in TypeScript.
+    fn resolve_alias(&self, file: &FileAnalysis, path: &ImportPath) -> Option<PathResolution> {
+        let scope = self
+            .path_aliases
+            .iter()
+            .filter(|scope| encloses(&scope.directory, &file.path))
+            .max_by_key(|scope| scope.directory.len())?;
+        let specifier = path.segments.join("/");
+        let (mapping, captured) = best_mapping(&scope.mappings, &specifier)?;
+        let found = mapping
+            .targets
+            .iter()
+            .filter_map(|target| normalize(&target.replacen('*', captured, 1)))
+            .find_map(|target| self.find(&target));
+        Some(match found {
+            Some(file) => PathResolution::Files(vec![file]),
+            None if mapping.pattern == "*" => package(&path.segments),
+            None => PathResolution::Unresolved,
+        })
+    }
+
+    fn find(&self, target: &str) -> Option<String> {
+        candidates(target)
+            .into_iter()
+            .find(|candidate| self.known.contains(candidate.as_str()))
+    }
+}
+
+/// The package a bare specifier names: `react/jsx-runtime` → `react`, `@scope/name/sub` → `@scope/name`.
+fn package(segments: &[String]) -> PathResolution {
+    match segments {
+        [] => PathResolution::Unresolved,
+        [scope, name, ..] if scope.starts_with('@') => {
+            PathResolution::External(format!("{scope}/{name}"))
+        }
+        [package, ..] => PathResolution::External(package.clone()),
     }
 }
 
@@ -74,21 +114,6 @@ fn candidates(target: &str) -> Vec<String> {
     candidates
 }
 
-/// Resolves `.` and `..` segments; `None` if the path climbs above the root.
-fn normalize(path: &str) -> Option<String> {
-    let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            _ => parts.push(part),
-        }
-    }
-    Some(parts.join("/"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,7 +131,7 @@ mod tests {
 
     fn resolve_all(source_code: &str) -> Vec<PathResolution> {
         let known: HashSet<&str> = TREE.into_iter().collect();
-        let resolver = JavaScriptResolver::new(&known);
+        let resolver = JavaScriptResolver::new(&known, &[]);
         let analysis = analyze_file(Language::TypeScript, source_code.as_bytes(), "src/app.ts");
         analysis
             .imports
@@ -149,6 +174,109 @@ mod tests {
                 PathResolution::External("@scope/name".to_owned()),
                 PathResolution::External("node:fs".to_owned()),
             ]
+        );
+    }
+
+    fn resolve_with_aliases(
+        tree: &[&str],
+        aliases: &[PathAliases],
+        file: &str,
+        source_code: &str,
+    ) -> Vec<PathResolution> {
+        let known: HashSet<&str> = tree.iter().copied().collect();
+        let aliases = crate::resolution::aliases::with_sveltekit_defaults(aliases, tree);
+        let resolver = JavaScriptResolver::new(&known, &aliases);
+        let analysis = analyze_file(Language::TypeScript, source_code.as_bytes(), file);
+        analysis
+            .imports
+            .iter()
+            .map(|import| resolver.resolve(&analysis, &import.paths[0]))
+            .collect()
+    }
+
+    fn mapping(pattern: &str, targets: &[&str]) -> crate::resolution::PathMapping {
+        crate::resolution::PathMapping {
+            pattern: pattern.to_owned(),
+            targets: targets.iter().map(|target| (*target).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn sveltekit_lib_resolves_without_any_tsconfig() {
+        let tree = [
+            "svelte.config.js",
+            "src/routes/+page.ts",
+            "src/lib/index.ts",
+            "src/lib/stores/game.svelte.ts",
+        ];
+        assert_eq!(
+            resolve_with_aliases(
+                &tree,
+                &[],
+                "src/routes/+page.ts",
+                "import a from '$lib';\nimport b from '$lib/stores/game.svelte';\nimport c from '$lib/missing';\nimport d from '$app/navigation';"
+            ),
+            [
+                files("src/lib/index.ts"),
+                files("src/lib/stores/game.svelte.ts"),
+                PathResolution::Unresolved,
+                PathResolution::External("$app".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn tsconfig_paths_and_base_url() {
+        let tree = [
+            "src/components/Button.tsx",
+            "src/util/format.ts",
+            "src/main.ts",
+        ];
+        let aliases = [PathAliases {
+            directory: String::new(),
+            mappings: vec![mapping("@/*", &["src/*"]), mapping("*", &["src/*"])],
+        }];
+        assert_eq!(
+            resolve_with_aliases(
+                &tree,
+                &aliases,
+                "src/main.ts",
+                "import a from '@/components/Button';\nimport b from 'util/format';\nimport c from 'react';\nimport d from '@/gone';"
+            ),
+            [
+                files("src/components/Button.tsx"),
+                files("src/util/format.ts"),
+                PathResolution::External("react".to_owned()),
+                PathResolution::Unresolved,
+            ]
+        );
+    }
+
+    #[test]
+    fn the_nearest_configuration_applies() {
+        let tree = [
+            "web/src/a.ts",
+            "web/src/shared.ts",
+            "src/shared.ts",
+            "src/b.ts",
+        ];
+        let aliases = [
+            PathAliases {
+                directory: String::new(),
+                mappings: vec![mapping("~/*", &["src/*"])],
+            },
+            PathAliases {
+                directory: "web".to_owned(),
+                mappings: vec![mapping("~/*", &["web/src/*"])],
+            },
+        ];
+        assert_eq!(
+            resolve_with_aliases(&tree, &aliases, "web/src/a.ts", "import x from '~/shared';"),
+            [files("web/src/shared.ts")]
+        );
+        assert_eq!(
+            resolve_with_aliases(&tree, &aliases, "src/b.ts", "import x from '~/shared';"),
+            [files("src/shared.ts")]
         );
     }
 }

@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{PathResolution, join, relative_base};
+use super::{PathResolution, encloses, join, relative_base};
 use crate::analysis::{FileAnalysis, ImportPath};
 
 pub(super) struct PythonResolver<'a> {
@@ -148,14 +148,6 @@ fn choose<'a>(
         [single] if matched_segments > 1 => Some(single.file),
         _ => None,
     }
-}
-
-/// Whether `root` (a directory, `""` for the tree root) contains `path`.
-fn encloses(root: &str, path: &str) -> bool {
-    root.is_empty()
-        || path
-            .strip_prefix(root)
-            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 #[cfg(test)]
