@@ -3,6 +3,8 @@ name = "rusty-bob-cli"
 description = "Command-line front end for rusty-bob: walks a source tree and prints JSON"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "rusty-bob"

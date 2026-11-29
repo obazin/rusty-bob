@@ -5,6 +5,8 @@ members = ["rusty-bob", "rusty-bob-cli"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/obazin/rusty-bob"
 
 [workspace.dependencies]
 rusty-bob = { path = "rusty-bob", version = "0.1.0" }

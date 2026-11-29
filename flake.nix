@@ -24,6 +24,7 @@
 
         meta = {
           description = "Dependency coupling report, dependency graph and git change-history metrics for a source tree";
+          license = lib.pkgs.lib.licenses.mit;
           # The binary the rusty-bob-cli crate ships.
           mainProgram = "rusty-bob";
         };

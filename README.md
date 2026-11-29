@@ -57,3 +57,7 @@ Resolution works from file paths and declarations, plus the path aliases of `tsc
 Known limits: aliases defined only in bundler configuration (Vite `resolve.alias`, webpack, SvelteKit `kit.alias`) and `extends` of package presets (`@tsconfig/svelte`) are not read, so such aliases show up as external packages; `.svelte`, `.vue`, `.jsx`, `.tsx` and `.mjs` files are resolved as targets but not analysed. A JavaScript name imported and then exported separately (`import { A } from './a'; export { A }`) is not followed.
 
 <!-- cli-help:end -->
+
+## License
+
+[MIT](LICENSE)
