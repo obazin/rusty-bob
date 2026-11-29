@@ -1,5 +1,8 @@
 //! Thin I/O shell around the `rusty-bob` library: walks a
-//! directory or reads a git log, calls the pure functions, prints JSON.
+//! directory or reads a git log, calls the pure functions, prints JSON or
+//! writes the HTML graph report.
+
+mod html_report;
 
 use std::collections::HashSet;
 use std::fs;
@@ -15,9 +18,10 @@ use rusty_bob::commits::{
     filter_changes, keep_existing,
 };
 use rusty_bob::{
-    CargoPackage, FileAnalysis, InsightOptions, Language, PathAliases, Resolution,
-    ResolutionOptions, TypeScriptConfig, analyze_file, create_report, dependency_graph, insights,
-    parse_cargo_manifest, parse_typescript_config, path_aliases, resolve_dependencies,
+    CargoPackage, ExternalNodeKind, FileAnalysis, InsightOptions, Language, PathAliases,
+    Resolution, ResolutionOptions, TypeScriptConfig, analyze_file, create_report, dependency_graph,
+    external_graph, insights, parse_cargo_manifest, parse_typescript_config, path_aliases,
+    resolve_dependencies,
 };
 use serde::Serialize;
 
@@ -144,6 +148,17 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         seed: u64,
     },
+    /// Interactive HTML report of the file dependency graph and of the
+    /// external packages each file imports, as one self-contained page.
+    GraphHtml {
+        directory: PathBuf,
+        /// File the report is written to.
+        #[arg(long, short)]
+        output: PathBuf,
+        /// Seed for the starting positions of the layout.
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+    },
     /// Change frequency, change matrix and co-change graph from a git log.
     #[command(after_help = format!("Produce the input with:\n  {GIT_LOG_COMMAND} > log.txt"))]
     Commits {
@@ -216,6 +231,11 @@ fn main() -> Result<()> {
             &resolve_directory(&directory)?.dependencies,
             seed,
         )),
+        Command::GraphHtml {
+            directory,
+            output,
+            seed,
+        } => write_graph_report(&directory, &output, seed),
         Command::Commits {
             log,
             top,
@@ -268,6 +288,34 @@ fn main() -> Result<()> {
             print_json(&insights)
         }
     }
+}
+
+/// Writes the HTML report of `directory` to `output`, named after the directory.
+fn write_graph_report(directory: &Path, output: &Path, seed: u64) -> Result<()> {
+    let resolution = resolve_directory(directory)?;
+    let internal = dependency_graph(&resolution.dependencies, seed);
+    let external = external_graph(&resolution.external_imports, seed);
+    let title = fs::canonicalize(directory)
+        .ok()
+        .and_then(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| directory.display().to_string());
+    fs::write(output, html_report::render(&title, &internal, &external))
+        .with_context(|| format!("writing {}", output.display()))?;
+    let package_count = external
+        .nodes
+        .iter()
+        .filter(|node| node.kind == ExternalNodeKind::Package)
+        .count();
+    eprintln!(
+        "wrote {}: {} files and {} dependencies, {package_count} external packages",
+        output.display(),
+        internal.nodes.len(),
+        internal.edges.len(),
+    );
+    Ok(())
 }
 
 /// The history of `directory`, with paths relative to it (`--relative`), so

@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="generator" content="rusty-bob">
+<title>{{TITLE}} · dependency graph</title>
+<style>
+{{STYLE}}
+</style>
+</head>
+<body>
+<div class="application">
+  <header class="toolbar toolbar-top">
+    <div class="identity">
+      <h1 class="title">{{TITLE}}</h1>
+      <p class="statistics" id="statistics" aria-live="polite"></p>
+    </div>
+    <nav class="tabs" role="tablist" aria-label="Graph">
+      <button class="tab" role="tab" id="tab-internal" data-view="internal" aria-selected="true" aria-controls="view-internal">Internal</button>
+      <button class="tab" role="tab" id="tab-external" data-view="external" aria-selected="false" aria-controls="view-external">External</button>
+    </nav>
+    <div class="search">
+      <svg class="search-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg>
+      <input id="search" type="search" list="search-options" placeholder="Search files and packages" autocomplete="off" spellcheck="false" aria-label="Search the graph">
+      <kbd class="search-shortcut" aria-hidden="true">/</kbd>
+      <datalist id="search-options"></datalist>
+    </div>
+    <button class="icon-button" id="theme-toggle" type="button" aria-label="Toggle light and dark theme" title="Toggle theme">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3.2"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1"/></svg>
+    </button>
+  </header>
+
+  <main class="stage">
+    <section class="view" id="view-internal" role="tabpanel" aria-labelledby="tab-internal"></section>
+    <section class="view" id="view-external" role="tabpanel" aria-labelledby="tab-external" hidden></section>
+    <div class="notice" id="notice" hidden></div>
+  </main>
+
+  <details class="toolbar legend" id="legend" open>
+    <summary class="legend-summary">
+      Legend
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4.5 6.5 3.5 3.5 3.5-3.5"/></svg>
+    </summary>
+    <div class="legend-controls" id="legend-controls"></div>
+    <ul class="legend-items" id="legend-items"></ul>
+  </details>
+
+  <div class="toolbar controls" role="group" aria-label="View controls">
+    <button class="icon-button" id="zoom-in" type="button" aria-label="Zoom in" title="Zoom in">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.5v9M3.5 8h9"/></svg>
+    </button>
+    <button class="icon-button" id="zoom-out" type="button" aria-label="Zoom out" title="Zoom out">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8h9"/></svg>
+    </button>
+    <button class="icon-button" id="zoom-fit" type="button" aria-label="Fit the graph" title="Fit the graph">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/></svg>
+    </button>
+    <span class="separator" aria-hidden="true"></span>
+    <button class="icon-button" id="animate-layout" type="button" aria-pressed="false" aria-label="Animate the layout" title="Animate the layout (ForceAtlas2)">
+      <svg class="play" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3.5v9l7-4.5z"/></svg>
+      <svg class="pause" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 3.5v9M10.5 3.5v9"/></svg>
+    </button>
+  </div>
+
+  <aside class="panel" id="panel" aria-label="Selection details" hidden>
+    <header class="panel-header">
+      <div class="panel-heading">
+        <h2 class="panel-title" id="panel-title"></h2>
+        <p class="panel-path" id="panel-path"></p>
+      </div>
+      <button class="icon-button" id="panel-close" type="button" aria-label="Close the details" title="Close (Esc)">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg>
+      </button>
+    </header>
+    <div class="panel-badges" id="panel-badges"></div>
+    <div class="panel-body" id="panel-body"></div>
+  </aside>
+</div>
+<script type="application/json" id="report-data">{{DATA}}</script>
+<script>{{GRAPHOLOGY}}</script>
+<script>{{GRAPHOLOGY_LIBRARY}}</script>
+<script>{{SIGMA}}</script>
+<script>
+{{APPLICATION}}
+</script>
+</body>
+</html>

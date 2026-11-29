@@ -1,4 +1,5 @@
-//! The dependency graph as data: nodes, edges, coupling flags and layout positions.
+//! The dependency graphs as data: the file graph with coupling flags, and the
+//! graph of files importing external packages, both with layout positions.
 
 use std::collections::HashMap;
 
@@ -6,6 +7,7 @@ use serde::Serialize;
 
 use crate::algorithms::{Position, spring_layout, strongly_connected_components};
 use crate::dependency::{Dependency, DependencyKind};
+use crate::resolution::ExternalImport;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DependencyGraph {
@@ -81,6 +83,88 @@ pub fn dependency_graph(dependencies: &[Dependency], seed: u64) -> DependencyGra
     DependencyGraph { nodes, edges }
 }
 
+/// Files of the tree and the external packages they import.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ExternalGraph {
+    pub nodes: Vec<ExternalNode>,
+    pub edges: Vec<ExternalEdge>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ExternalNode {
+    /// A file path relative to the analysed root, or a top-level package name.
+    pub name: String,
+    pub kind: ExternalNodeKind,
+    pub position: Position,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalNodeKind {
+    File,
+    Package,
+}
+
+/// A file importing a package: `source` is a file node, `target` a package
+/// node, both indices of [`ExternalGraph::nodes`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExternalEdge {
+    pub source: usize,
+    pub target: usize,
+    /// Imports of the package by the file collapsed into this edge.
+    pub import_count: usize,
+}
+
+/// Builds the bipartite graph of files and the external packages they import,
+/// laid out with a seeded spring layout.
+///
+/// Nodes appear in first-seen order, each file before the package it imports.
+/// A file and a package with the same name stay two nodes. Repeated
+/// `(file, package)` pairs collapse into one edge counting its imports.
+pub fn external_graph<'a>(external_imports: &'a [ExternalImport], seed: u64) -> ExternalGraph {
+    let mut indices: HashMap<(ExternalNodeKind, &str), usize> = HashMap::new();
+    let mut keys: Vec<(ExternalNodeKind, &str)> = Vec::new();
+    let mut index_of = |key: (ExternalNodeKind, &'a str)| -> usize {
+        *indices.entry(key).or_insert_with(|| {
+            keys.push(key);
+            keys.len() - 1
+        })
+    };
+    let mut edges: Vec<ExternalEdge> = Vec::new();
+    let mut edge_positions: HashMap<(usize, usize), usize> = HashMap::new();
+    for import in external_imports {
+        let source = index_of((ExternalNodeKind::File, &import.source));
+        let target = index_of((ExternalNodeKind::Package, &import.package));
+        match edge_positions.get(&(source, target)) {
+            Some(&position) => edges[position].import_count += 1,
+            None => {
+                edge_positions.insert((source, target), edges.len());
+                edges.push(ExternalEdge {
+                    source,
+                    target,
+                    import_count: 1,
+                });
+            }
+        }
+    }
+
+    let pairs: Vec<(usize, usize)> = edges
+        .iter()
+        .map(|edge| (edge.source, edge.target))
+        .collect();
+    let positions = spring_layout(keys.len(), &pairs, seed);
+    let nodes = keys
+        .into_iter()
+        .zip(positions)
+        .map(|((kind, name), position)| ExternalNode {
+            name: name.to_owned(),
+            kind,
+            position,
+        })
+        .collect();
+    ExternalGraph { nodes, edges }
+}
+
 /// Assigns consecutive indices to names, in first-seen order.
 #[derive(Default)]
 pub(crate) struct Interner {
@@ -150,6 +234,67 @@ mod tests {
             ]
         );
         assert_eq!(graph, dependency_graph(&dependencies, 0));
+    }
+
+    fn external(source: &str, package: &str) -> ExternalImport {
+        ExternalImport {
+            source: source.to_owned(),
+            package: package.to_owned(),
+            text: package.to_owned(),
+            kind: DependencyKind::Import,
+        }
+    }
+
+    #[test]
+    fn external_graph_links_files_to_packages() {
+        let imports = [
+            external("a.py", "requests"),
+            external("a.py", "requests"),
+            external("b.py", "requests"),
+            external("b.py", "a.py"),
+        ];
+        let graph = external_graph(&imports, 0);
+        let nodes: Vec<(&str, ExternalNodeKind)> = graph
+            .nodes
+            .iter()
+            .map(|node| (node.name.as_str(), node.kind))
+            .collect();
+        assert_eq!(
+            nodes,
+            [
+                ("a.py", ExternalNodeKind::File),
+                ("requests", ExternalNodeKind::Package),
+                ("b.py", ExternalNodeKind::File),
+                ("a.py", ExternalNodeKind::Package),
+            ]
+        );
+        assert_eq!(
+            graph.edges,
+            [
+                ExternalEdge {
+                    source: 0,
+                    target: 1,
+                    import_count: 2
+                },
+                ExternalEdge {
+                    source: 2,
+                    target: 1,
+                    import_count: 1
+                },
+                ExternalEdge {
+                    source: 2,
+                    target: 3,
+                    import_count: 1
+                },
+            ]
+        );
+        assert_eq!(graph, external_graph(&imports, 0));
+    }
+
+    #[test]
+    fn no_external_imports_give_an_empty_external_graph() {
+        let graph = external_graph(&[], 0);
+        assert!(graph.nodes.is_empty() && graph.edges.is_empty());
     }
 
     #[test]
