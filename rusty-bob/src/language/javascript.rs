@@ -5,6 +5,7 @@ use tree_sitter::Node;
 use super::complexity::{
     Construct, Rules, count_children, field_text, has_child_of_kind, logical_operator,
 };
+use super::typing::{Annotation, Slot, TypingRules, contains_named, parameters};
 use super::{Visit, node_text, visit_descendants};
 use crate::analysis::{FileAnalysis, Import, ImportPath};
 use crate::dependency::DependencyKind;
@@ -307,7 +308,7 @@ pub(super) const COMPLEXITY: Rules = Rules {
     construct: complexity_construct,
     function_name,
     container_name: |node, source_code| match node.kind() {
-        "class_declaration" | "class" | "abstract_class_declaration" => {
+        "class_declaration" | "class" | "abstract_class_declaration" | "interface_declaration" => {
             field_text(node, "name", source_code)
         }
         _ if complexity_construct(node, source_code) == Construct::Function => {
@@ -367,6 +368,210 @@ fn function_name(node: Node, source_code: &[u8]) -> Option<String> {
         "assignment_expression" => field_text(parent, "left", source_code),
         "field_definition" => field_text(parent, "property", source_code),
         "public_field_definition" => field_text(parent, "name", source_code),
+        _ => None,
+    }
+}
+
+/// TypeScript typing rules. A parameter without a type or default value is
+/// implicitly `any`; a function with a body infers its return type, a
+/// signature without one (interface method, overload, `declare`) does not.
+/// Functions passed as arguments or assigned to a typed variable take their
+/// types from the context, so only functions assigned to an untyped variable,
+/// field or default export are counted, besides declarations and methods.
+/// `any` is dynamic. Exported declarations, `declare`d ones and the
+/// non-`private` members of exported classes and interfaces are public.
+pub(super) const TYPING: TypingRules = TypingRules {
+    signature,
+    is_dynamic: |written, source_code| {
+        contains_named(written, "predefined_type", "any", source_code)
+    },
+    is_public,
+    escape_hatch,
+};
+
+fn signature<'tree>(node: Node<'tree>, source_code: &[u8]) -> Option<Vec<Slot<'tree>>> {
+    let has_body = match node.kind() {
+        "function_declaration" | "generator_function_declaration" => true,
+        "method_definition" => node
+            .parent()
+            .is_some_and(|parent| parent.kind() == "class_body"),
+        "function_signature" | "method_signature" | "abstract_method_signature" => false,
+        "function_expression" | "generator_function" | "arrow_function" => {
+            let parent = node.parent()?;
+            match parent.kind() {
+                "variable_declarator" | "public_field_definition" => {
+                    parent.child_by_field_name("type").is_none()
+                }
+                "export_statement" => true,
+                _ => false,
+            }
+        }
+        _ => false,
+    };
+    let is_signature = has_body
+        || matches!(
+            node.kind(),
+            "function_signature" | "method_signature" | "abstract_method_signature"
+        );
+    if !is_signature {
+        return None;
+    }
+    let mut slots: Vec<Slot> = parameters(node)
+        .into_iter()
+        .filter(|parameter| {
+            matches!(
+                parameter.kind(),
+                "required_parameter" | "optional_parameter"
+            )
+        })
+        .map(|parameter| {
+            let annotation = match parameter.child_by_field_name("type") {
+                Some(written) => Annotation::Written(written),
+                None if parameter.child_by_field_name("value").is_some() => Annotation::Inferred,
+                None => Annotation::Missing,
+            };
+            let pattern = parameter
+                .child_by_field_name("pattern")
+                .unwrap_or(parameter);
+            Slot::parameter(pattern, source_code, annotation)
+        })
+        .collect();
+    // `x => …`: a single parameter without parentheses has no type.
+    if let Some(parameter) = node.child_by_field_name("parameter") {
+        slots.push(Slot::parameter(parameter, source_code, Annotation::Missing));
+    }
+    if field_text(node, "name", source_code).as_deref() != Some("constructor") {
+        slots.push(Slot::return_type(
+            match node.child_by_field_name("return_type") {
+                Some(written) => Annotation::Written(written),
+                None if has_body => Annotation::Inferred,
+                None => Annotation::Missing,
+            },
+        ));
+    }
+    Some(slots)
+}
+
+fn is_public(function: Node, source_code: &[u8]) -> bool {
+    let is_private_member = |node: Node| {
+        node.child_by_field_name("name")
+            .is_some_and(|name| name.kind() == "private_property_identifier")
+            || {
+                let mut cursor = node.walk();
+                node.children(&mut cursor).any(|child| {
+                    child.kind() == "accessibility_modifier"
+                        && node_text(child, source_code) == "private"
+                })
+            }
+    };
+    if is_private_member(function) {
+        return false;
+    }
+    let mut statement = function;
+    while let Some(parent) = statement.parent() {
+        if parent.kind() == "program" {
+            break;
+        }
+        let allowed = match parent.kind() {
+            "class_body"
+            | "class_declaration"
+            | "abstract_class_declaration"
+            | "class"
+            | "interface_body"
+            | "interface_declaration"
+            | "object_type"
+            | "type_alias_declaration"
+            | "export_statement"
+            | "ambient_declaration"
+            | "variable_declarator"
+            | "lexical_declaration"
+            | "variable_declaration" => true,
+            "public_field_definition" => !is_private_member(parent),
+            _ => false,
+        };
+        if !allowed {
+            return false;
+        }
+        statement = parent;
+    }
+    match statement.kind() {
+        "export_statement" | "ambient_declaration" => true,
+        _ => {
+            let name = match statement.kind() {
+                "lexical_declaration" | "variable_declaration" => {
+                    let mut declarator = function;
+                    while declarator.kind() != "variable_declarator" {
+                        match declarator.parent() {
+                            Some(parent) => declarator = parent,
+                            None => return false,
+                        }
+                    }
+                    field_text(declarator, "name", source_code)
+                }
+                _ => field_text(statement, "name", source_code),
+            };
+            name.is_some_and(|name| {
+                statement
+                    .parent()
+                    .is_some_and(|program| exported_names(program, source_code).contains(&name))
+            })
+        }
+    }
+}
+
+/// Names exported by `export { a, b as c }` and `export default a`.
+fn exported_names(program: Node, source_code: &[u8]) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut cursor = program.walk();
+    for statement in program.named_children(&mut cursor) {
+        if statement.kind() != "export_statement"
+            || statement.child_by_field_name("source").is_some()
+        {
+            continue;
+        }
+        if let Some(value) = statement
+            .child_by_field_name("value")
+            .filter(|value| value.kind() == "identifier")
+        {
+            names.push(node_text(value, source_code));
+        }
+        let mut cursor = statement.walk();
+        for clause in statement
+            .named_children(&mut cursor)
+            .filter(|child| child.kind() == "export_clause")
+        {
+            names.extend(
+                specifiers(clause, "export_specifier", source_code)
+                    .into_iter()
+                    .filter_map(|name| name.item),
+            );
+        }
+    }
+    names
+}
+
+/// `as any`, `<any>value`, `value!`, and `@ts-ignore`, `@ts-expect-error`, `@ts-nocheck` comments.
+fn escape_hatch(node: Node, source_code: &[u8]) -> Option<&'static str> {
+    match node.kind() {
+        // `value as any`: the type follows the expression; `<any>value`: it is
+        // the only argument of the leading `type_arguments`.
+        "as_expression" | "type_assertion" => {
+            let written = match node.kind() {
+                "as_expression" => node.named_child(1),
+                _ => node
+                    .named_child(0)
+                    .and_then(|arguments| arguments.named_child(0)),
+            }?;
+            (written.kind() == "predefined_type" && node_text(written, source_code) == "any")
+                .then_some("as any")
+        }
+        "non_null_expression" => Some("non-null assertion"),
+        "comment" => {
+            let text = node_text(node, source_code);
+            ["ts-ignore", "ts-expect-error", "ts-nocheck"]
+                .into_iter()
+                .find(|directive| text.contains(&format!("@{directive}")))
+        }
         _ => None,
     }
 }

@@ -5,6 +5,7 @@ mod java;
 mod javascript;
 mod python;
 mod rust;
+mod typing;
 
 use tree_sitter::{Node, Parser};
 
@@ -21,8 +22,9 @@ fn grammar(language: Language) -> tree_sitter::Language {
     }
 }
 
-/// Parses `source_code` and records its imports, declarations, type usages
-/// and the size and complexity of each function, in document order.
+/// Parses `source_code` and records its imports, declarations, type usages,
+/// the size and complexity of each function, in document order, and how
+/// strongly its function signatures are typed.
 ///
 /// `path` should be relative to the analysed root with `/` separators, since
 /// [`crate::resolve_dependencies`] resolves relative imports against it.
@@ -37,6 +39,7 @@ pub fn analyze_file(language: Language, source_code: &[u8], path: &str) -> FileA
         declarations: Vec::new(),
         type_usages: Vec::new(),
         functions: Vec::new(),
+        typing: None,
     };
     let mut parser = Parser::new();
     parser
@@ -61,6 +64,15 @@ pub fn analyze_file(language: Language, source_code: &[u8], path: &str) -> FileA
         Language::Rust => &rust::COMPLEXITY,
     };
     analysis.functions = complexity::measure_functions(root, source_code, complexity_rules);
+    let typing_rules = match language {
+        Language::Java => Some(&java::TYPING),
+        Language::JavaScript => None,
+        Language::TypeScript => Some(&javascript::TYPING),
+        Language::Python => Some(&python::TYPING),
+        Language::Rust => Some(&rust::TYPING),
+    };
+    analysis.typing = typing_rules
+        .map(|rules| typing::measure_typing(root, source_code, rules, complexity_rules));
     analysis
 }
 

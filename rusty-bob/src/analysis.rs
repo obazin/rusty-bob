@@ -55,6 +55,58 @@ pub struct FileAnalysis {
     pub type_usages: Vec<TypeUsage>,
     /// Every function, method, closure and lambda, in document order.
     pub functions: Vec<FunctionMetrics>,
+    /// How strongly function signatures are typed; `None` for JavaScript,
+    /// which has no type annotations.
+    pub typing: Option<TypingMetrics>,
+}
+
+/// How strongly the function signatures of one file are typed.
+///
+/// A slot is a parameter or return type position of a function, method or
+/// method signature. Closures and lambdas have none: their types are inferred.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct TypingMetrics {
+    pub slot_count: usize,
+    /// Slots of public functions: what other files see and call.
+    pub public_slot_count: usize,
+    /// Slots whose type the checker cannot rely on, in document order.
+    pub weak_slots: Vec<WeakSlot>,
+    /// Casts and checker suppressions inside bodies, in document order.
+    pub escape_hatches: Vec<EscapeHatch>,
+}
+
+/// A parameter or return type the checker cannot rely on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WeakSlot {
+    /// Qualified like [`FunctionMetrics::name`].
+    pub function: String,
+    pub line: usize,
+    /// The parameter as written (`x`, `*args`, `{ a, b }`); `None` for the return type.
+    pub parameter: Option<String>,
+    pub weakness: Weakness,
+    /// Whether other files can call the function.
+    pub public: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Weakness {
+    /// No annotation where the language does not infer one: Python parameters
+    /// and return types, TypeScript parameters (implicitly `any`) and the
+    /// return types of TypeScript signatures without a body.
+    Missing,
+    /// A type that switches checking off, alone or inside another type:
+    /// Python `Any`, TypeScript `any`, Java `Object`, Rust `dyn Any`.
+    Dynamic,
+}
+
+/// A place where the code overrides or silences the type checker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EscapeHatch {
+    pub line: usize,
+    /// `cast`, `type: ignore`, `as any`, `non-null assertion`, `ts-ignore`,
+    /// `ts-expect-error`, `ts-nocheck`, `reference cast`, `unchecked`, `transmute`.
+    pub kind: String,
 }
 
 /// Size and complexity of one function. Nested functions and closures are

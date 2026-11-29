@@ -1,6 +1,7 @@
 use tree_sitter::Node;
 
 use super::complexity::{Construct, Rules, field_text, logical_operator};
+use super::typing::{Annotation, Slot, TypingRules, contains_named, parameters};
 use super::{Visit, node_text, split_path, visit_descendants};
 use crate::analysis::{FileAnalysis, Import, ImportPath};
 use crate::dependency::DependencyKind;
@@ -200,6 +201,111 @@ fn is_catch_all(clause: Node, source_code: &[u8]) -> bool {
         && clause.named_children(&mut cursor).any(|child| {
             child.kind() == "case_pattern" && node_text(child, source_code).trim() == "_"
         })
+}
+
+/// Typing rules: every parameter but a method's `self` or `cls`, and the
+/// return type, must be annotated (`__init__` may leave its return out);
+/// `Any` is dynamic. A name starting with `_`, other than a dunder, is
+/// private, and so is anything defined inside a function.
+pub(super) const TYPING: TypingRules = TypingRules {
+    signature,
+    is_dynamic: |written, source_code| contains_named(written, "identifier", "Any", source_code),
+    is_public,
+    escape_hatch,
+};
+
+fn signature<'tree>(node: Node<'tree>, source_code: &[u8]) -> Option<Vec<Slot<'tree>>> {
+    if node.kind() != "function_definition" {
+        return None;
+    }
+    let mut slots = Vec::new();
+    for (index, parameter) in parameters(node).into_iter().enumerate() {
+        let annotation = match parameter.kind() {
+            "identifier"
+                if index == 0
+                    && is_method(node)
+                    && matches!(node_text(parameter, source_code).as_str(), "self" | "cls") =>
+            {
+                continue;
+            }
+            "identifier"
+            | "default_parameter"
+            | "list_splat_pattern"
+            | "dictionary_splat_pattern" => Annotation::Missing,
+            "typed_parameter" | "typed_default_parameter" => {
+                match parameter.child_by_field_name("type") {
+                    Some(written) => Annotation::Written(written),
+                    None => Annotation::Missing,
+                }
+            }
+            // `*` and `/` separators.
+            _ => continue,
+        };
+        let named = match parameter.kind() {
+            "default_parameter" => parameter.child_by_field_name("name").unwrap_or(parameter),
+            _ => parameter,
+        };
+        slots.push(Slot::parameter(named, source_code, annotation));
+    }
+    slots.push(Slot::return_type(
+        match node.child_by_field_name("return_type") {
+            Some(written) => Annotation::Written(written),
+            None if field_text(node, "name", source_code).as_deref() == Some("__init__") => {
+                Annotation::Inferred
+            }
+            None => Annotation::Missing,
+        },
+    ));
+    Some(slots)
+}
+
+/// A function defined directly in a class body, decorated or not.
+fn is_method(function: Node) -> bool {
+    let mut parent = function.parent();
+    if parent.is_some_and(|parent| parent.kind() == "decorated_definition") {
+        parent = parent.and_then(|decorated| decorated.parent());
+    }
+    parent
+        .filter(|block| block.kind() == "block")
+        .and_then(|block| block.parent())
+        .is_some_and(|owner| owner.kind() == "class_definition")
+}
+
+fn is_public(function: Node, source_code: &[u8]) -> bool {
+    let is_public_name = |node: Node| {
+        field_text(node, "name", source_code).is_some_and(|name| {
+            !name.starts_with('_') || (name.starts_with("__") && name.ends_with("__"))
+        })
+    };
+    if !is_public_name(function) {
+        return false;
+    }
+    let mut ancestor = function.parent();
+    while let Some(node) = ancestor {
+        match node.kind() {
+            "function_definition" => return false,
+            "class_definition" if !is_public_name(node) => return false,
+            _ => {}
+        }
+        ancestor = node.parent();
+    }
+    true
+}
+
+/// `typing.cast(…)`, `# type: ignore`, `# pyright: ignore`.
+fn escape_hatch(node: Node, source_code: &[u8]) -> Option<&'static str> {
+    match node.kind() {
+        "comment" => {
+            let text = node_text(node, source_code);
+            (text.contains("type: ignore") || text.contains("pyright: ignore"))
+                .then_some("type: ignore")
+        }
+        "call" => {
+            let function = node_text(node.child_by_field_name("function")?, source_code);
+            (function == "cast" || function.ends_with(".cast")).then_some("cast")
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

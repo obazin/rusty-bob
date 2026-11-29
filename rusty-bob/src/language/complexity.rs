@@ -176,7 +176,7 @@ fn continues_sequence(node: Node, operator: &str, source_code: &[u8], rules: &Ru
 }
 
 /// The function's own name, prefixed by the names of what encloses it.
-fn qualified_name(function: Node, source_code: &[u8], rules: &Rules) -> String {
+pub(super) fn qualified_name(function: Node, source_code: &[u8], rules: &Rules) -> String {
     let mut parts = vec![
         (rules.function_name)(function, source_code)
             .unwrap_or_else(|| rules.anonymous_name.to_owned()),

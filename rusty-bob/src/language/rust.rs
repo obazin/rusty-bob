@@ -3,6 +3,7 @@ use tree_sitter::Node;
 use super::complexity::{
     Construct, Rules, count_children, field_text, has_child_of_kind, logical_operator,
 };
+use super::typing::{Annotation, Slot, TypingRules, contains, contains_named, parameters};
 use super::{node_text, split_path, type_identifiers_below};
 use crate::analysis::{FileAnalysis, Import, ImportPath, TypeUsage};
 use crate::dependency::DependencyKind;
@@ -237,7 +238,7 @@ fn relative_to_file(segments: Vec<String>, inline_module: &[String]) -> Vec<Stri
 pub(super) const COMPLEXITY: Rules = Rules {
     construct: complexity_construct,
     function_name: |node, source_code| {
-        (node.kind() == "function_item")
+        matches!(node.kind(), "function_item" | "function_signature_item")
             .then(|| field_text(node, "name", source_code))
             .flatten()
     },
@@ -282,6 +283,87 @@ fn complexity_construct(node: Node, source_code: &[u8]) -> Construct {
         }
         _ => Construct::Ignore,
     }
+}
+
+/// Typing rules: Rust requires every parameter type and a missing return type
+/// is `()`, so only `dyn Any` is weak, alone or inside another type. `self`
+/// is not a slot, and closures have none. `pub` functions (any visibility),
+/// methods of `pub` traits and trait implementations are public, unless a
+/// private inline module (`mod tests`) or a function body encloses them.
+pub(super) const TYPING: TypingRules = TypingRules {
+    signature,
+    is_dynamic: |written, source_code| {
+        contains(written, |node| {
+            node.kind() == "dynamic_type"
+                && contains_named(node, "type_identifier", "Any", source_code)
+        })
+    },
+    is_public,
+    escape_hatch,
+};
+
+fn signature<'tree>(node: Node<'tree>, source_code: &[u8]) -> Option<Vec<Slot<'tree>>> {
+    if !matches!(node.kind(), "function_item" | "function_signature_item") {
+        return None;
+    }
+    let mut slots: Vec<Slot> = parameters(node)
+        .into_iter()
+        .filter(|parameter| parameter.kind() == "parameter")
+        .filter_map(|parameter| {
+            let written = parameter.child_by_field_name("type")?;
+            Some(Slot::parameter(
+                parameter,
+                source_code,
+                Annotation::Written(written),
+            ))
+        })
+        .collect();
+    slots.push(Slot::return_type(
+        match node.child_by_field_name("return_type") {
+            Some(written) => Annotation::Written(written),
+            None => Annotation::Inferred,
+        },
+    ));
+    Some(slots)
+}
+
+fn is_public(function: Node, _source_code: &[u8]) -> bool {
+    let owner = function
+        .parent()
+        .filter(|parent| parent.kind() == "declaration_list")
+        .and_then(|list| list.parent());
+    let visible = has_visibility(function)
+        || owner.is_some_and(|owner| match owner.kind() {
+            "impl_item" => owner.child_by_field_name("trait").is_some(),
+            "trait_item" => has_visibility(owner),
+            _ => false,
+        });
+    let mut ancestor = function.parent();
+    while let Some(node) = ancestor {
+        match node.kind() {
+            "mod_item" if !has_visibility(node) => return false,
+            "block" | "function_item" => return false,
+            _ => {}
+        }
+        ancestor = node.parent();
+    }
+    visible
+}
+
+fn has_visibility(item: Node) -> bool {
+    let mut cursor = item.walk();
+    item.children(&mut cursor)
+        .any(|child| child.kind() == "visibility_modifier")
+}
+
+/// `transmute` calls, `std::mem::transmute::<A, B>(…)` included.
+fn escape_hatch(node: Node, source_code: &[u8]) -> Option<&'static str> {
+    if node.kind() != "call_expression" {
+        return None;
+    }
+    let function = node_text(node.child_by_field_name("function")?, source_code);
+    let path = function.split("::<").next().unwrap_or_default();
+    (path == "transmute" || path.ends_with("::transmute")).then_some("transmute")
 }
 
 #[cfg(test)]

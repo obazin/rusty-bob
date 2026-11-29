@@ -1,6 +1,6 @@
 //! Report on a source tree: incoming/outgoing dependency counts and their
 //! statistics, tightly coupled groups, what the tree depends on outside
-//! itself, and function complexity.
+//! itself, function complexity, and weak typing weighted by its dependents.
 
 use std::collections::{HashMap, HashSet};
 
@@ -12,6 +12,7 @@ use crate::complexity_report::{ComplexityReport, complexity_report};
 use crate::graph::Interner;
 use crate::resolution::{Resolution, UnresolvedImport};
 use crate::statistics::Statistics;
+use crate::typing_report::{TypingReport, typing_report};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Report {
@@ -27,6 +28,7 @@ pub struct Report {
     /// Imports that look local but match no file: worth checking by hand.
     pub unresolved_imports: Vec<UnresolvedImport>,
     pub complexity: ComplexityReport,
+    pub typing: TypingReport,
 }
 
 /// Files caught in dependency cycles with each other: none can be understood,
@@ -76,7 +78,7 @@ pub enum Direction {
 }
 
 /// Builds the report from resolved file-to-file dependencies and the
-/// functions measured in each file.
+/// functions and signatures measured in each file.
 ///
 /// A file depending on another through several imports or type usages counts
 /// once: counts are numbers of distinct files.
@@ -101,6 +103,7 @@ pub fn create_report(resolution: &Resolution, analyses: &[FileAnalysis]) -> Repo
         external_packages: external_packages(resolution),
         unresolved_imports: resolution.unresolved_imports.clone(),
         complexity: complexity_report(analyses),
+        typing: typing_report(resolution, analyses),
     }
 }
 

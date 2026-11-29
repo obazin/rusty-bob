@@ -122,17 +122,18 @@ struct Arguments {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Per-file imports, declared types and type usages, before resolution.
+    /// Per-file imports, declarations, type usages, function complexity and
+    /// signature typing, before resolution.
     Analyses { directory: PathBuf },
     /// File-to-file dependencies of Java, JavaScript, TypeScript, Python and
     /// Rust files, with external and unresolved imports.
     Dependencies { directory: PathBuf },
     /// Rank files by incoming/outgoing dependencies, with statistics, tightly
-    /// coupled groups and external packages, and rank functions and files by
-    /// cyclomatic and cognitive complexity.
+    /// coupled groups and external packages, rank functions and files by
+    /// cyclomatic and cognitive complexity, and files by weak typing × dependents.
     Report {
         directory: PathBuf,
-        /// Number of functions and files listed in each complexity ranking.
+        /// Number of functions and files listed in each complexity and typing ranking.
         #[arg(long, default_value_t = 20)]
         top: usize,
     },
@@ -207,6 +208,7 @@ fn main() -> Result<()> {
                 .functions_by_cognitive_complexity
                 .truncate(top);
             report.complexity.files_by_complexity.truncate(top);
+            report.typing.files_by_penalty.truncate(top);
             print_json(&report)
         }
         Command::Graph { directory, seed } => print_json(&dependency_graph(

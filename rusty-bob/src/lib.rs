@@ -3,12 +3,12 @@
 //! Nothing here touches the filesystem, the network or a clock: callers pass
 //! source code as bytes and git history as text, and get plain data back.
 //!
-//! - [`analyze_file`] records a file's imports, declarations, type usages and per-function complexity with tree-sitter.
+//! - [`analyze_file`] records a file's imports, declarations, type usages, per-function complexity and signature typing with tree-sitter.
 //! - [`resolve_dependencies`] turns those into file-to-file dependencies, plus external and unresolved imports;
 //!   [`parse_typescript_config`] and [`path_aliases`] turn `tsconfig.json` files into the aliases it needs,
 //!   [`parse_cargo_manifest`] turns `Cargo.toml` files into crate names.
 //! - [`create_report`] ranks files by incoming/outgoing dependencies, finds tightly coupled groups, lists external
-//!   packages, and ranks functions and files by cyclomatic and cognitive complexity.
+//!   packages, ranks functions and files by cyclomatic and cognitive complexity, and files by weak typing × dependents.
 //! - [`dependency_graph`] gives the file graph with coupling flags and a seeded layout.
 //! - [`commits`] measures change frequency and co-change from `git log`.
 //! - [`insights`] combines them with history: hotspots, complexity hotspots and hidden coupling.
@@ -24,9 +24,13 @@ mod language;
 mod report;
 mod resolution;
 mod statistics;
+mod typing_report;
 
 pub use algorithms::{Position, simple_cycles, spring_layout, strongly_connected_components};
-pub use analysis::{FileAnalysis, FunctionMetrics, Import, ImportPath, Language, TypeUsage};
+pub use analysis::{
+    EscapeHatch, FileAnalysis, FunctionMetrics, Import, ImportPath, Language, TypeUsage,
+    TypingMetrics, WeakSlot, Weakness,
+};
 pub use complexity_report::{
     ComplexityReport, FileComplexity, FunctionComplexity, complexity_report,
 };
@@ -46,3 +50,4 @@ pub use resolution::{
     parse_cargo_manifest, parse_typescript_config, path_aliases, resolve_dependencies,
 };
 pub use statistics::Statistics;
+pub use typing_report::{FileTyping, TypingReport, typing_report};

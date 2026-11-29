@@ -3,6 +3,7 @@ use tree_sitter::Node;
 use super::complexity::{
     Construct, Rules, field_text, has_child_of_kind, is_alternative_of_parent, logical_operator,
 };
+use super::typing::{Annotation, Slot, TypingRules, contains_named, parameters};
 use super::{Visit, node_text, split_path, type_identifiers_below, visit_descendants};
 use crate::analysis::{FileAnalysis, Import, ImportPath, TypeUsage};
 use crate::dependency::DependencyKind;
@@ -160,6 +161,106 @@ fn complexity_construct(node: Node, source_code: &[u8]) -> Construct {
         }
         _ if is_else_branch() => Construct::Else,
         _ => Construct::Ignore,
+    }
+}
+
+/// Typing rules: Java requires every type, so only `Object` is weak, alone or
+/// inside another type (`Map<String, Object>`). Constructors have no return
+/// slot. Anything not `private` is public (package-private code is reachable
+/// from the rest of its package), except inside a method or anonymous class.
+pub(super) const TYPING: TypingRules = TypingRules {
+    signature,
+    is_dynamic: |written, source_code| {
+        contains_named(written, "type_identifier", "Object", source_code)
+    },
+    is_public,
+    escape_hatch,
+};
+
+fn signature<'tree>(node: Node<'tree>, source_code: &[u8]) -> Option<Vec<Slot<'tree>>> {
+    if !matches!(
+        node.kind(),
+        "method_declaration" | "constructor_declaration"
+    ) {
+        return None;
+    }
+    let mut slots: Vec<Slot> = parameters(node)
+        .into_iter()
+        .filter_map(|parameter| {
+            let written = match parameter.kind() {
+                "formal_parameter" => parameter.child_by_field_name("type"),
+                // `String... names`: the type is the first named child.
+                "spread_parameter" => parameter.named_child(0),
+                // The receiver parameter `Outer this` is not a real parameter.
+                _ => None,
+            }?;
+            Some(Slot::parameter(
+                parameter,
+                source_code,
+                Annotation::Written(written),
+            ))
+        })
+        .collect();
+    if let Some(written) = node.child_by_field_name("type") {
+        slots.push(Slot::return_type(Annotation::Written(written)));
+    }
+    Some(slots)
+}
+
+fn is_public(function: Node, _source_code: &[u8]) -> bool {
+    if is_private(function) {
+        return false;
+    }
+    let mut ancestor = function.parent();
+    while let Some(node) = ancestor {
+        match node.kind() {
+            kind if TYPE_DECLARATIONS.contains(&kind) && is_private(node) => return false,
+            "method_declaration"
+            | "constructor_declaration"
+            | "lambda_expression"
+            | "object_creation_expression"
+            | "block"
+            | "constructor_body" => return false,
+            _ => {}
+        }
+        ancestor = node.parent();
+    }
+    true
+}
+
+/// Whether a declaration's `modifiers` include `private`.
+fn is_private(declaration: Node) -> bool {
+    let mut cursor = declaration.walk();
+    let modifiers = declaration
+        .children(&mut cursor)
+        .find(|child| child.kind() == "modifiers");
+    modifiers.is_some_and(|modifiers| {
+        let mut cursor = modifiers.walk();
+        modifiers
+            .children(&mut cursor)
+            .any(|modifier| modifier.kind() == "private")
+    })
+}
+
+/// Casts to a reference type (`(String) value`), which the compiler cannot
+/// check, and `@SuppressWarnings("unchecked")` or `("rawtypes")`.
+fn escape_hatch(node: Node, source_code: &[u8]) -> Option<&'static str> {
+    match node.kind() {
+        "cast_expression" => {
+            let target = node.child_by_field_name("type")?;
+            (!matches!(
+                target.kind(),
+                "integral_type" | "floating_point_type" | "boolean_type"
+            ))
+            .then_some("reference cast")
+        }
+        "annotation" => {
+            let suppressed = node_text(node.child_by_field_name("arguments")?, source_code);
+            (field_text(node, "name", source_code).as_deref() == Some("SuppressWarnings")
+                && (suppressed.contains("unchecked") || suppressed.contains("rawtypes")))
+            .then_some("unchecked")
+        }
+        _ => None,
     }
 }
 
