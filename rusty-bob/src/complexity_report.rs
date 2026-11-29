@@ -42,6 +42,8 @@ pub struct FileComplexity {
     pub cognitive_complexity: usize,
     /// Of the file's most cyclomatically complex function.
     pub maximum_cyclomatic_complexity: usize,
+    /// That function's name (the first one, if several tie).
+    pub most_complex_function: String,
 }
 
 pub fn complexity_report(analyses: &[FileAnalysis]) -> ComplexityReport {
@@ -91,25 +93,31 @@ pub(crate) fn file_complexities(analyses: &[FileAnalysis]) -> Vec<FileComplexity
     let mut files: Vec<FileComplexity> = analyses
         .iter()
         .filter(|analysis| !analysis.functions.is_empty())
-        .map(|analysis| FileComplexity {
-            path: analysis.path.clone(),
-            function_count: analysis.functions.len(),
-            cyclomatic_complexity: analysis
+        .map(|analysis| {
+            let most_complex = analysis
                 .functions
                 .iter()
-                .map(|function| function.cyclomatic_complexity)
-                .sum(),
-            cognitive_complexity: analysis
-                .functions
-                .iter()
-                .map(|function| function.cognitive_complexity)
-                .sum(),
-            maximum_cyclomatic_complexity: analysis
-                .functions
-                .iter()
-                .map(|function| function.cyclomatic_complexity)
-                .max()
-                .unwrap_or(0),
+                .rev()
+                .max_by_key(|function| function.cyclomatic_complexity);
+            FileComplexity {
+                path: analysis.path.clone(),
+                function_count: analysis.functions.len(),
+                cyclomatic_complexity: analysis
+                    .functions
+                    .iter()
+                    .map(|function| function.cyclomatic_complexity)
+                    .sum(),
+                cognitive_complexity: analysis
+                    .functions
+                    .iter()
+                    .map(|function| function.cognitive_complexity)
+                    .sum(),
+                maximum_cyclomatic_complexity: most_complex
+                    .map_or(0, |function| function.cyclomatic_complexity),
+                most_complex_function: most_complex
+                    .map(|function| function.name.clone())
+                    .unwrap_or_default(),
+            }
         })
         .collect();
     files.sort_by(|first, second| {
@@ -197,6 +205,11 @@ mod tests {
             summary,
             [("src/b.rs", 1, 5, 7, 5), ("src/a.rs", 2, 5, 1, 4)]
         );
+        let most_complex: Vec<&str> = files
+            .iter()
+            .map(|file| file.most_complex_function.as_str())
+            .collect();
+        assert_eq!(most_complex, ["nested", "flat"]);
     }
 
     #[test]

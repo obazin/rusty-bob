@@ -259,6 +259,7 @@ fn main() -> Result<()> {
             );
             insights.hotspots.truncate(top);
             insights.complexity_hotspots.truncate(top);
+            insights.worst_function_hotspots.truncate(top);
             insights.hidden_couplings.truncate(top);
             print_json(&insights)
         }

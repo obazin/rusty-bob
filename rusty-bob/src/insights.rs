@@ -33,8 +33,13 @@ impl Default for InsightOptions {
 pub struct Insights {
     /// Most risky first.
     pub hotspots: Vec<Hotspot>,
-    /// Most risky first.
+    /// Files ranked by `total_score`: changes weighted by all the file's
+    /// logic, which grows with its size.
     pub complexity_hotspots: Vec<ComplexityHotspot>,
+    /// The same files ranked by `worst_function_score`: changes weighted by
+    /// the file's most complex function, which singles out tangled code
+    /// whatever the file's size.
+    pub worst_function_hotspots: Vec<ComplexityHotspot>,
     /// Most often changed together first.
     pub hidden_couplings: Vec<HiddenCoupling>,
     /// Commits touching at least one source file of the tree.
@@ -71,8 +76,12 @@ pub struct ComplexityHotspot {
     pub cognitive_complexity: usize,
     /// Of the file's most cyclomatically complex function.
     pub maximum_cyclomatic_complexity: usize,
+    /// That function's name.
+    pub most_complex_function: String,
     /// `changes × cyclomatic_complexity`.
-    pub score: usize,
+    pub total_score: usize,
+    /// `changes × maximum_cyclomatic_complexity`.
+    pub worst_function_score: usize,
 }
 
 /// Two files changed together repeatedly although neither depends on the
@@ -155,19 +164,30 @@ pub fn insights(
         .filter_map(|file| {
             let changes = change_counts.get(file.path.as_str()).copied().unwrap_or(0);
             (changes > 0).then(|| ComplexityHotspot {
-                score: changes * file.cyclomatic_complexity,
+                total_score: changes * file.cyclomatic_complexity,
+                worst_function_score: changes * file.maximum_cyclomatic_complexity,
                 changes,
                 cyclomatic_complexity: file.cyclomatic_complexity,
                 cognitive_complexity: file.cognitive_complexity,
                 maximum_cyclomatic_complexity: file.maximum_cyclomatic_complexity,
+                most_complex_function: file.most_complex_function,
                 path: file.path,
             })
         })
         .collect();
+    let mut worst_function_hotspots = complexity_hotspots.clone();
     complexity_hotspots.sort_by(|first, second| {
         second
-            .score
-            .cmp(&first.score)
+            .total_score
+            .cmp(&first.total_score)
+            .then_with(|| second.worst_function_score.cmp(&first.worst_function_score))
+            .then_with(|| first.path.cmp(&second.path))
+    });
+    worst_function_hotspots.sort_by(|first, second| {
+        second
+            .worst_function_score
+            .cmp(&first.worst_function_score)
+            .then_with(|| second.total_score.cmp(&first.total_score))
             .then_with(|| first.path.cmp(&second.path))
     });
 
@@ -200,6 +220,7 @@ pub fn insights(
     Insights {
         hotspots,
         complexity_hotspots,
+        worst_function_hotspots,
         hidden_couplings,
         commit_count: commits.len(),
         large_commit_count: commits
@@ -242,11 +263,15 @@ mod tests {
             .collect()
     }
 
-    /// `core.rs` has complexity 2, `a.rs` 1, `b.rs` no function, `app.rs` 3.
+    /// Total cyclomatic complexity: `core.rs` 2, `a.rs` 5 spread over five
+    /// trivial functions, `b.rs` no function, `app.rs` 3.
     fn analyses() -> Vec<FileAnalysis> {
         [
             ("core.rs", "fn core(ready: bool) { if ready {} }"),
-            ("a.rs", "fn a() {}"),
+            (
+                "a.rs",
+                "fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\nfn e() {}",
+            ),
             ("b.rs", "struct B;"),
             ("app.rs", "fn main(x: bool, y: bool) { if x && y {} }"),
         ]
@@ -296,22 +321,40 @@ mod tests {
             .collect();
         // `core.rs`: 3 dependents × 2 changes; `a.rs`: 1 dependent × 3 changes. `app.rs` has no dependents.
         assert_eq!(hotspots, [("core.rs", 3, 2, 6), ("a.rs", 1, 3, 3)]);
-        let complexity_hotspots: Vec<(&str, usize, usize, usize)> = insights
-            .complexity_hotspots
-            .iter()
-            .map(|hotspot| {
-                (
-                    hotspot.path.as_str(),
-                    hotspot.changes,
-                    hotspot.cyclomatic_complexity,
-                    hotspot.score,
-                )
-            })
-            .collect();
-        // `core.rs`: 2 changes × 2; `a.rs`: 3 × 1; `app.rs`: 1 × 3. `b.rs` has no function.
+        let ranking = |hotspots: &[ComplexityHotspot]| -> Vec<(String, usize, usize)> {
+            hotspots
+                .iter()
+                .map(|hotspot| {
+                    (
+                        hotspot.path.clone(),
+                        hotspot.total_score,
+                        hotspot.worst_function_score,
+                    )
+                })
+                .collect()
+        };
+        let entry = |path: &str, total: usize, worst: usize| (path.to_owned(), total, worst);
+        // By total: `a.rs`, 3 changes × five trivial functions, leads. `b.rs` has no function.
         assert_eq!(
-            complexity_hotspots,
-            [("core.rs", 2, 2, 4), ("a.rs", 3, 1, 3), ("app.rs", 1, 3, 3)]
+            ranking(&insights.complexity_hotspots),
+            [
+                entry("a.rs", 15, 3),
+                entry("core.rs", 4, 4),
+                entry("app.rs", 3, 3)
+            ]
+        );
+        // By worst function: `core.rs`, 2 changes × 2, leads.
+        assert_eq!(
+            ranking(&insights.worst_function_hotspots),
+            [
+                entry("core.rs", 4, 4),
+                entry("a.rs", 15, 3),
+                entry("app.rs", 3, 3)
+            ]
+        );
+        assert_eq!(
+            insights.complexity_hotspots[1].most_complex_function,
+            "core"
         );
         assert_eq!(insights.commit_count, 4);
     }
