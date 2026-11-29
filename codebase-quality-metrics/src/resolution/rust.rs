@@ -1,23 +1,29 @@
-//! Rust: module paths from the file layout of each crate's `src/` directory.
+//! Rust: module paths from the file layout of each Cargo package.
 //!
-//! A crate is a `src/` directory holding `lib.rs` or `main.rs`; its name is
-//! the directory above `src/` with `-` turned into `_` (the usual Cargo
-//! convention, since `Cargo.toml` is not read). Inline `mod x { … }` blocks
+//! A package is a directory holding `Cargo.toml` (passed in as
+//! [`CargoPackage`]s) or a `src/` with `lib.rs` or `main.rs`. Its `src/` is one
+//! module tree, rooted at `lib.rs` (or `main.rs`) and imported by the crate
+//! name from `Cargo.toml`, else by the directory name with `-` turned into `_`.
+//! Its `tests/`, `examples/`, `benches/` and `src/bin/` are shared trees whose
+//! top-level files are crate roots of their own (`tests/api.rs` declaring
+//! `mod common;` reaches `tests/common/mod.rs`). Inline `mod x { … }` blocks
 //! are not modules here: their contents belong to the enclosing file.
 
 use std::collections::{HashMap, HashSet};
 
-use super::{PathResolution, parent_directory};
+use super::cargo::CargoPackage;
+use super::{PathResolution, join, parent_directory};
 use crate::analysis::{FileAnalysis, ImportPath, TypeUsage};
 use crate::language::Language;
 
 pub(super) struct RustResolver<'a> {
+    /// Crate name → index of its library module tree.
     crate_names: HashMap<String, usize>,
-    /// `(crate, module path)` → file. The crate root has the empty module path.
+    /// `(module tree, module path)` → file. A library tree's root has the empty path.
     modules: HashMap<(usize, Vec<String>), &'a str>,
-    /// File → `(crate, module path)`, for files inside a crate's `src/`.
+    /// File → `(module tree, module path)`, for files inside a module tree.
     file_modules: HashMap<&'a str, (usize, Vec<String>)>,
-    /// File → type names it declares.
+    /// File → names it declares at top level.
     declarations: HashMap<&'a str, HashSet<&'a str>>,
 }
 
@@ -36,8 +42,21 @@ enum Target<'a> {
     Unresolved,
 }
 
+/// A directory whose `.rs` files form one module namespace.
+struct ModuleTree {
+    directory: String,
+    /// `tests/`, `examples/`, `benches/`, `src/bin/`: every top-level file is a crate root.
+    shared: bool,
+}
+
+const SHARED_TREES: [&str; 4] = ["tests", "examples", "benches", "src/bin"];
+
 impl<'a> RustResolver<'a> {
-    pub(super) fn new(known: &'a HashSet<&'a str>, analyses: &'a [FileAnalysis]) -> Self {
+    pub(super) fn new(
+        known: &'a HashSet<&'a str>,
+        analyses: &'a [FileAnalysis],
+        packages: &[CargoPackage],
+    ) -> Self {
         let mut files: Vec<&'a str> = known
             .iter()
             .copied()
@@ -45,66 +64,106 @@ impl<'a> RustResolver<'a> {
             .collect();
         files.sort_unstable();
 
-        let mut source_directories: Vec<&str> = files
+        let mut package_directories: Vec<String> = files
             .iter()
             .filter(|path| path.ends_with("/lib.rs") || path.ends_with("/main.rs"))
-            .map(|path| parent_directory(path))
-            .filter(|directory| *directory == "src" || directory.ends_with("/src"))
+            .filter_map(|path| {
+                let directory = parent_directory(path);
+                (directory == "src" || directory.ends_with("/src"))
+                    .then(|| parent_directory(directory).to_owned())
+            })
+            .chain(packages.iter().map(|package| package.directory.clone()))
             .collect();
-        source_directories.sort_unstable();
-        source_directories.dedup();
+        package_directories.sort_unstable();
+        package_directories.dedup();
 
+        let holds_files = |directory: &str| {
+            let prefix = format!("{directory}/");
+            files.iter().any(|file| file.starts_with(&prefix))
+        };
+        let mut trees: Vec<ModuleTree> = Vec::new();
         let mut crate_names = HashMap::new();
-        for (crate_index, directory) in source_directories.iter().enumerate() {
-            let package_directory = parent_directory(directory);
-            if let Some(name) = package_directory
-                .rsplit('/')
-                .next()
-                .filter(|name| !name.is_empty())
-            {
-                crate_names.insert(name.replace('-', "_"), crate_index);
+        for package_directory in &package_directories {
+            let source = join(package_directory, ["src"]);
+            if holds_files(&source) {
+                let crate_name = packages
+                    .iter()
+                    .find(|package| &package.directory == package_directory)
+                    .map(|package| package.crate_name.clone())
+                    .or_else(|| {
+                        package_directory
+                            .rsplit('/')
+                            .next()
+                            .filter(|name| !name.is_empty())
+                            .map(|name| name.replace('-', "_"))
+                    });
+                if let Some(crate_name) = crate_name {
+                    crate_names.insert(crate_name, trees.len());
+                }
+                trees.push(ModuleTree {
+                    directory: source,
+                    shared: false,
+                });
+            }
+            for shared in SHARED_TREES {
+                let directory = join(package_directory, shared.split('/'));
+                if holds_files(&directory) {
+                    trees.push(ModuleTree {
+                        directory,
+                        shared: true,
+                    });
+                }
             }
         }
 
         let mut modules = HashMap::new();
         let mut file_modules = HashMap::new();
         for &file in &files {
-            // The innermost `src/` wins for crates nested inside other packages.
-            let Some((crate_index, relative)) = source_directories
+            // The innermost tree wins: `src/bin/` inside `src/`, nested packages.
+            let Some((tree_index, relative)) = trees
                 .iter()
                 .enumerate()
-                .filter_map(|(index, directory)| {
-                    file.strip_prefix(directory)
+                .filter_map(|(index, tree)| {
+                    file.strip_prefix(tree.directory.as_str())
                         .and_then(|rest| rest.strip_prefix('/'))
                         .map(|relative| (index, relative))
                 })
-                .max_by_key(|(index, _)| source_directories[*index].len())
+                .max_by_key(|(index, _)| trees[*index].directory.len())
             else {
                 continue;
             };
-            let module_path: Vec<String> = match relative {
-                "lib.rs" | "main.rs" => Vec::new(),
-                _ => {
-                    let mut components: Vec<String> = relative
-                        .trim_end_matches(".rs")
-                        .split('/')
-                        .map(str::to_owned)
-                        .collect();
-                    if components.last().is_some_and(|last| last == "mod") {
-                        components.pop();
-                    }
-                    components
+            let mut components: Vec<String> = relative
+                .trim_end_matches(".rs")
+                .split('/')
+                .map(str::to_owned)
+                .collect();
+            if trees[tree_index].shared {
+                if components.len() == 1 {
+                    // A crate root of its own, reachable from its siblings as a module.
+                    modules.entry((tree_index, components)).or_insert(file);
+                    file_modules.insert(file, (tree_index, Vec::new()));
+                    continue;
                 }
-            };
+                if components
+                    .last()
+                    .is_some_and(|last| last == "mod" || last == "main")
+                {
+                    components.pop();
+                }
+            } else if relative == "lib.rs" || relative == "main.rs" {
+                components.clear();
+            } else if components.last().is_some_and(|last| last == "mod") {
+                components.pop();
+            }
             // A crate with both roots shares one module tree; `lib.rs` is its root.
             if relative == "lib.rs" {
-                modules.insert((crate_index, module_path.clone()), file);
+                modules.insert((tree_index, components.clone()), file);
             } else {
                 modules
-                    .entry((crate_index, module_path.clone()))
+                    .entry((tree_index, components.clone()))
                     .or_insert(file);
             }
-            file_modules.insert(file, (crate_index, module_path));
+            file_modules.insert(file, (tree_index, components));
         }
 
         let declarations = analyses
@@ -288,7 +347,7 @@ mod tests {
             .iter()
             .map(|analysis| analysis.path.as_str())
             .collect();
-        let resolver = RustResolver::new(&known, analyses);
+        let resolver = RustResolver::new(&known, analyses, &[]);
         analyses[file]
             .imports
             .iter()
@@ -350,6 +409,95 @@ mod tests {
         );
     }
 
+    fn resolve_all(
+        files: &[(&str, &str)],
+        packages: &[CargoPackage],
+    ) -> Vec<(String, Vec<PathResolution>)> {
+        let analyses: Vec<FileAnalysis> = files
+            .iter()
+            .map(|(path, source_code)| analyze_file(Language::Rust, source_code.as_bytes(), path))
+            .collect();
+        let known: HashSet<&str> = analyses
+            .iter()
+            .map(|analysis| analysis.path.as_str())
+            .collect();
+        let resolver = RustResolver::new(&known, &analyses, packages);
+        analyses
+            .iter()
+            .map(|analysis| {
+                (
+                    analysis.path.clone(),
+                    analysis
+                        .imports
+                        .iter()
+                        .flat_map(|import| {
+                            import
+                                .paths
+                                .iter()
+                                .map(|path| resolver.resolve(analysis, path))
+                        })
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cargo_names_tests_and_binaries() {
+        let tree = [
+            ("src/lib.rs", "pub mod board;"),
+            ("src/board.rs", "pub struct Board;"),
+            ("src/bin/cli.rs", "use millennium::board::Board;\nmod args;"),
+            ("src/bin/args.rs", ""),
+            (
+                "tests/parity.rs",
+                "mod common;\nuse common::fixture;\nuse millennium::board;",
+            ),
+            (
+                "tests/common/mod.rs",
+                "use crate::common::helper;\npub fn fixture() {}",
+            ),
+        ];
+        let package = CargoPackage {
+            directory: String::new(),
+            crate_name: "millennium".to_owned(),
+        };
+        let resolved = resolve_all(&tree, &[package]);
+        let imports = |path: &str| {
+            resolved
+                .iter()
+                .find(|(file, _)| file == path)
+                .map(|(_, imports)| imports.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(imports("src/lib.rs"), [files("src/board.rs")]);
+        assert_eq!(
+            imports("src/bin/cli.rs"),
+            [files("src/board.rs"), files("src/bin/args.rs")]
+        );
+        assert_eq!(
+            imports("tests/parity.rs"),
+            [
+                files("tests/common/mod.rs"),
+                files("tests/common/mod.rs"),
+                files("src/board.rs")
+            ]
+        );
+        assert_eq!(
+            imports("tests/common/mod.rs"),
+            [files("tests/common/mod.rs")]
+        );
+
+        // Without the manifest, the root crate has no name: `millennium` is external.
+        let unnamed = resolve_all(&tree, &[]);
+        let cli = &unnamed
+            .iter()
+            .find(|(file, _)| file == "src/bin/cli.rs")
+            .expect("analysed")
+            .1;
+        assert_eq!(cli[0], PathResolution::External("millennium".to_owned()));
+    }
+
     #[test]
     fn type_usages_resolve_through_uses_globs_and_qualified_paths() {
         let analyses = workspace();
@@ -357,7 +505,7 @@ mod tests {
             .iter()
             .map(|analysis| analysis.path.as_str())
             .collect();
-        let resolver = RustResolver::new(&known, &analyses);
+        let resolver = RustResolver::new(&known, &analyses, &[]);
         let targets = |file: usize| -> Vec<(String, Option<String>)> {
             analyses[file]
                 .type_usages

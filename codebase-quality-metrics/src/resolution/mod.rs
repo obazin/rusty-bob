@@ -8,6 +8,7 @@
 //! file matches), never guessed.
 
 mod aliases;
+mod cargo;
 mod java;
 mod javascript;
 mod python;
@@ -26,6 +27,7 @@ pub use aliases::{
     PathAliases, PathMapping, TypeScriptConfig, TypeScriptConfigError, parse_typescript_config,
     path_aliases,
 };
+pub use cargo::{CargoManifestError, CargoPackage, parse_cargo_manifest};
 
 /// Configuration that file layout alone cannot reveal.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -34,6 +36,9 @@ pub struct ResolutionOptions {
     /// `$lib` is added for any directory holding a `svelte.config.*` that does
     /// not map it already.
     pub path_aliases: Vec<PathAliases>,
+    /// Rust packages, e.g. from [`parse_cargo_manifest`], so crates are found by
+    /// their real name. Without them, a crate is named after its directory.
+    pub cargo_packages: Vec<CargoPackage>,
 }
 
 /// File-to-file dependencies of a source tree, plus what stayed outside it.
@@ -93,7 +98,7 @@ pub fn resolve_dependencies(
     let java = java::JavaResolver::new(analyses);
     let path_aliases = aliases::with_sveltekit_defaults(&options.path_aliases, &known);
     let javascript = javascript::JavaScriptResolver::new(&known, &path_aliases);
-    let rust = rust::RustResolver::new(&known, analyses);
+    let rust = rust::RustResolver::new(&known, analyses, &options.cargo_packages);
 
     let resolve_path = |analysis: &FileAnalysis, path: &ImportPath| match analysis.language {
         Language::Python => python.resolve_with_item(analysis, path),

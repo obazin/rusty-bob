@@ -14,9 +14,9 @@ use codebase_quality_metrics::commits::{
     filter_changes, keep_existing,
 };
 use codebase_quality_metrics::{
-    FileAnalysis, InsightOptions, Language, PathAliases, Resolution, ResolutionOptions,
-    TypeScriptConfig, analyze_file, create_report, dependency_graph, insights,
-    parse_typescript_config, path_aliases, resolve_dependencies,
+    CargoPackage, FileAnalysis, InsightOptions, Language, PathAliases, Resolution,
+    ResolutionOptions, TypeScriptConfig, analyze_file, create_report, dependency_graph, insights,
+    parse_cargo_manifest, parse_typescript_config, path_aliases, resolve_dependencies,
 };
 use ignore::WalkBuilder;
 use serde::Serialize;
@@ -202,8 +202,32 @@ fn resolve_directory(directory: &Path) -> Result<Resolution> {
 fn resolve_scanned(directory: &Path, scanned: &ScannedDirectory) -> Resolution {
     let options = ResolutionOptions {
         path_aliases: load_path_aliases(directory, &scanned.paths),
+        cargo_packages: load_cargo_packages(directory, &scanned.paths),
     };
     resolve_dependencies(&scanned.analyses, &scanned.paths, &options)
+}
+
+/// The package of every `Cargo.toml` of the tree; virtual workspace manifests have none.
+fn load_cargo_packages(directory: &Path, paths: &[String]) -> Vec<CargoPackage> {
+    paths
+        .iter()
+        .filter(|path| path.rsplit('/').next() == Some("Cargo.toml"))
+        .filter_map(|path| {
+            let manifest = directory.join(path);
+            let parsed = fs::read_to_string(&manifest)
+                .map_err(|error| error.to_string())
+                .and_then(|text| {
+                    parse_cargo_manifest(path, &text).map_err(|error| error.to_string())
+                });
+            match parsed {
+                Ok(package) => package,
+                Err(error) => {
+                    eprintln!("warning: skipping {}: {error}", manifest.display());
+                    None
+                }
+            }
+        })
+        .collect()
 }
 
 /// Aliases from every `tsconfig*.json` and `jsconfig.json` of the tree, one
