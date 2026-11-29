@@ -1,13 +1,7 @@
 use serde::Serialize;
 
-/// A directed link found in source code.
-///
-/// For import-like kinds the source is the file path (relative to the analysed
-/// root) and the target is the raw import text as written, e.g. `os`,
-/// `'./module'` or `crate::{a, b}`. Targets are not resolved to files.
-///
-/// For [`DependencyKind::TypeUsage`] both ends are type names: the declaring
-/// class, struct or enum, and a type it mentions.
+/// A file depending on another file of the same tree. Both ends are paths
+/// relative to the analysed root; `kind` says how the dependency was found.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct Dependency {
     pub source: String,
@@ -36,6 +30,7 @@ pub enum DependencyKind {
     Require,
     /// Rust `use a::b;`.
     Use,
-    /// A type mentioned inside a Java class/interface or a Rust struct/enum.
+    /// A type mentioned inside a Java type declaration or a Rust struct/enum,
+    /// resolved to the file declaring that type.
     TypeUsage,
 }

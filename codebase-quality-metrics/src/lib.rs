@@ -3,23 +3,28 @@
 //! Nothing here touches the filesystem, the network or a clock: callers pass
 //! source code as bytes and git history as text, and get plain data back.
 //!
-//! - [`extract_dependencies`] finds imports and type usages with tree-sitter.
-//! - [`create_report`] ranks items by incoming/outgoing dependencies and finds cycles.
-//! - [`dependency_graph`] gives the graph with coupling flags and a seeded layout.
+//! - [`analyze_file`] records a file's imports, declared types and type usages with tree-sitter.
+//! - [`resolve_dependencies`] turns those into file-to-file dependencies, plus external and unresolved imports.
+//! - [`create_report`] ranks files by incoming/outgoing dependencies, finds cycles and lists external packages.
+//! - [`dependency_graph`] gives the file graph with coupling flags and a seeded layout.
 //! - [`commits`] measures change frequency and co-change from `git log`.
 
 mod algorithms;
+mod analysis;
 pub mod commits;
 mod dependency;
 mod graph;
 mod language;
 mod report;
+mod resolution;
 
 pub use algorithms::{Position, simple_cycles, spring_layout, strongly_connected_components};
+pub use analysis::{FileAnalysis, Import, ImportPath, TypeUsage};
 pub use dependency::{Dependency, DependencyKind};
 pub use graph::{DependencyGraph, GraphEdge, GraphNode, dependency_graph};
-pub use language::{Language, extract_dependencies};
+pub use language::{Language, analyze_file};
 pub use report::{
-    DependenciesReport, DependencyScore, DependencyStatistics, Direction, StatisticsGroup,
-    create_report,
+    DependenciesReport, DependencyScore, DependencyStatistics, Direction, ExternalPackage,
+    StatisticsGroup, create_report,
 };
+pub use resolution::{ExternalImport, Resolution, UnresolvedImport, resolve_dependencies};

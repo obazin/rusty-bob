@@ -1,4 +1,4 @@
-//! Dependency extraction from source code, one tree-sitter grammar per language.
+//! Source code analysis, one tree-sitter grammar per language.
 
 mod java;
 mod javascript;
@@ -10,7 +10,7 @@ use std::path::Path;
 use serde::Serialize;
 use tree_sitter::{Node, Parser};
 
-use crate::dependency::Dependency;
+use crate::analysis::FileAnalysis;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -53,34 +53,39 @@ impl Language {
     }
 }
 
-/// Parses `source_code` and returns the dependencies it declares, in document order.
+/// Parses `source_code` and records its imports, declared types and type
+/// usages, in document order.
 ///
-/// `file_path` is used verbatim as the source of import-like dependencies.
+/// `path` should be relative to the analysed root with `/` separators, since
+/// [`crate::resolve_dependencies`] resolves relative imports against it.
 /// Source code that does not parse cleanly still yields whatever tree-sitter
 /// could recover.
-pub fn extract_dependencies(
-    language: Language,
-    source_code: &[u8],
-    file_path: &str,
-) -> Vec<Dependency> {
+pub fn analyze_file(language: Language, source_code: &[u8], path: &str) -> FileAnalysis {
+    let mut analysis = FileAnalysis {
+        path: path.to_owned(),
+        language,
+        package: None,
+        imports: Vec::new(),
+        declared_types: Vec::new(),
+        type_usages: Vec::new(),
+    };
     let mut parser = Parser::new();
     parser
         .set_language(&language.grammar())
         .expect("bundled grammars are ABI-compatible with the tree-sitter runtime");
     let Some(tree) = parser.parse(source_code, None) else {
-        return Vec::new();
+        return analysis;
     };
     let root = tree.root_node();
-    let mut dependencies = Vec::new();
     match language {
-        Language::Java => java::extract(root, source_code, file_path, &mut dependencies),
+        Language::Java => java::analyze(root, source_code, &mut analysis),
         Language::JavaScript | Language::TypeScript => {
-            javascript::extract(root, source_code, file_path, &mut dependencies)
+            javascript::analyze(root, source_code, &mut analysis)
         }
-        Language::Python => python::extract(root, source_code, file_path, &mut dependencies),
-        Language::Rust => rust::extract(root, source_code, file_path, &mut dependencies),
+        Language::Python => python::analyze(root, source_code, &mut analysis),
+        Language::Rust => rust::analyze(root, source_code, &mut analysis),
     }
-    dependencies
+    analysis
 }
 
 /// What a visitor wants to do with the children of the node it was shown.
@@ -112,6 +117,14 @@ fn push_children_reversed<'tree>(node: Node<'tree>, pending: &mut Vec<Node<'tree
 
 fn node_text(node: Node, source_code: &[u8]) -> String {
     String::from_utf8_lossy(&source_code[node.byte_range()]).into_owned()
+}
+
+/// `a.b.c` → `["a", "b", "c"]`, ignoring whitespace and empty segments.
+fn split_path(text: &str, separator: &str) -> Vec<String> {
+    text.split(separator)
+        .map(|segment| segment.split_whitespace().collect::<String>())
+        .filter(|segment| !segment.is_empty())
+        .collect()
 }
 
 /// Every `type_identifier` below `declaration`, except `excluded` (the declaration's own name).

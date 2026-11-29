@@ -1,32 +1,26 @@
-//! JavaScript extraction, also used for TypeScript (the node kinds involved are shared).
+//! JavaScript analysis, also used for TypeScript (the node kinds involved are shared).
 
 use tree_sitter::Node;
 
 use super::{Visit, node_text, visit_descendants};
-use crate::dependency::{Dependency, DependencyKind};
+use crate::analysis::{FileAnalysis, Import, ImportPath};
+use crate::dependency::DependencyKind;
 
-pub(super) fn extract(
-    root: Node,
-    source_code: &[u8],
-    file_path: &str,
-    dependencies: &mut Vec<Dependency>,
-) {
+pub(super) fn analyze(root: Node, source_code: &[u8], analysis: &mut FileAnalysis) {
     visit_descendants(root, |node| match node.kind() {
         "import_statement" => {
             if let Some(source) = import_source(node) {
-                dependencies.push(Dependency::new(
-                    file_path,
-                    node_text(source, source_code),
-                    DependencyKind::Import,
-                ));
+                analysis
+                    .imports
+                    .push(module_import(source, source_code, DependencyKind::Import));
             }
             Visit::Skip
         }
         "call_expression" => {
             if let Some(argument) = required_module(node, source_code) {
-                dependencies.push(Dependency::new(
-                    file_path,
-                    node_text(argument, source_code),
+                analysis.imports.push(module_import(
+                    argument,
+                    source_code,
                     DependencyKind::Require,
                 ));
             }
@@ -35,6 +29,47 @@ pub(super) fn extract(
         }
         _ => Visit::Descend,
     });
+}
+
+fn module_import(string: Node, source_code: &[u8], kind: DependencyKind) -> Import {
+    let specifier = unquote(&node_text(string, source_code)).to_owned();
+    Import {
+        paths: vec![specifier_path(&specifier)],
+        text: specifier,
+        kind,
+    }
+}
+
+fn unquote(text: &str) -> &str {
+    let quotes: &[char] = &['\'', '"', '`'];
+    text.strip_prefix(quotes)
+        .and_then(|inner| inner.strip_suffix(quotes))
+        .unwrap_or(text)
+}
+
+/// `'./a/b'` → level 1, `["a", "b"]`; `'../a'` → level 2, `["a"]`; `'pkg/sub'` → level 0.
+/// Bundler query and fragment suffixes (`'./data.txt?raw'`) are not part of the path.
+fn specifier_path(specifier: &str) -> ImportPath {
+    let path = specifier.split(['?', '#']).next().unwrap_or(specifier);
+    let mut parts = path.split('/').peekable();
+    let mut relative_level = 0;
+    while let Some(&part) = parts.peek() {
+        match part {
+            "." => relative_level = relative_level.max(1),
+            ".." => relative_level = relative_level.max(1) + 1,
+            _ => break,
+        }
+        parts.next();
+    }
+    ImportPath {
+        relative_level,
+        ..ImportPath::absolute(
+            parts
+                .filter(|part| !part.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
 }
 
 /// The module string of `import … from 'a'`, or of TypeScript's `import x = require('a')`.
@@ -70,26 +105,33 @@ fn required_module<'tree>(call: Node<'tree>, source_code: &[u8]) -> Option<Node<
 
 #[cfg(test)]
 mod tests {
+    use super::specifier_path;
+    use crate::analysis::ImportPath;
     use crate::dependency::DependencyKind;
-    use crate::language::{Language, extract_dependencies};
+    use crate::language::{Language, analyze_file};
 
-    fn extract(language: Language, source_code: &str) -> Vec<(String, DependencyKind)> {
-        extract_dependencies(language, source_code.as_bytes(), "src/a.js")
+    fn imports(language: Language, source_code: &str) -> Vec<(String, DependencyKind)> {
+        analyze_file(language, source_code.as_bytes(), "src/a.js")
+            .imports
             .into_iter()
-            .map(|dependency| (dependency.target, dependency.kind))
+            .map(|import| (import.text, import.kind))
             .collect()
+    }
+
+    fn owned(text: &str, kind: DependencyKind) -> (String, DependencyKind) {
+        (text.to_owned(), kind)
     }
 
     #[test]
     fn imports_and_top_level_requires() {
         assert_eq!(
-            extract(
+            imports(
                 Language::JavaScript,
                 "const y = require('y');\nimport z from './z';"
             ),
             [
-                ("'y'".to_owned(), DependencyKind::Require),
-                ("'./z'".to_owned(), DependencyKind::Import)
+                owned("y", DependencyKind::Require),
+                owned("./z", DependencyKind::Import)
             ]
         );
     }
@@ -99,10 +141,10 @@ mod tests {
         let source_code =
             "foo(require('x'));\ndescribe('suite', () => { const b = require(\"b\"); });";
         assert_eq!(
-            extract(Language::JavaScript, source_code),
+            imports(Language::JavaScript, source_code),
             [
-                ("'x'".to_owned(), DependencyKind::Require),
-                ("\"b\"".to_owned(), DependencyKind::Require)
+                owned("x", DependencyKind::Require),
+                owned("b", DependencyKind::Require)
             ]
         );
     }
@@ -110,7 +152,7 @@ mod tests {
     #[test]
     fn requires_without_a_string_argument_are_ignored() {
         assert!(
-            extract(
+            imports(
                 Language::JavaScript,
                 "require();\nrequire(name);\nrequire(/* c */);"
             )
@@ -123,12 +165,37 @@ mod tests {
         let source_code =
             "import type { A } from './a';\nimport b = require('./b');\nlet c: C = require('c');";
         assert_eq!(
-            extract(Language::TypeScript, source_code),
+            imports(Language::TypeScript, source_code),
             [
-                ("'./a'".to_owned(), DependencyKind::Import),
-                ("'./b'".to_owned(), DependencyKind::Import),
-                ("'c'".to_owned(), DependencyKind::Require)
+                owned("./a", DependencyKind::Import),
+                owned("./b", DependencyKind::Import),
+                owned("c", DependencyKind::Require)
             ]
         );
+    }
+
+    #[test]
+    fn specifiers_become_relative_paths() {
+        let path = |level: usize, segments: &[&str]| ImportPath {
+            relative_level: level,
+            ..ImportPath::absolute(
+                segments
+                    .iter()
+                    .map(|segment| (*segment).to_owned())
+                    .collect(),
+            )
+        };
+        assert_eq!(specifier_path("./a/b"), path(1, &["a", "b"]));
+        assert_eq!(specifier_path("../../a"), path(3, &["a"]));
+        assert_eq!(specifier_path("."), path(1, &[]));
+        assert_eq!(
+            specifier_path("@scope/pkg/sub"),
+            path(0, &["@scope", "pkg", "sub"])
+        );
+        assert_eq!(
+            specifier_path("../data/game.pgn?raw"),
+            path(2, &["data", "game.pgn"])
+        );
+        assert_eq!(specifier_path("./icon.svg#symbol"), path(1, &["icon.svg"]));
     }
 }

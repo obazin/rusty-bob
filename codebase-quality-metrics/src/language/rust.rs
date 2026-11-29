@@ -1,88 +1,284 @@
 use tree_sitter::Node;
 
-use super::{Visit, node_text, type_identifiers_below, visit_descendants};
-use crate::dependency::{Dependency, DependencyKind};
+use super::{node_text, split_path, type_identifiers_below};
+use crate::analysis::{FileAnalysis, Import, ImportPath, TypeUsage};
+use crate::dependency::DependencyKind;
 
-pub(super) fn extract(
-    root: Node,
-    source_code: &[u8],
-    file_path: &str,
-    dependencies: &mut Vec<Dependency>,
-) {
-    visit_descendants(root, |node| match node.kind() {
-        "use_declaration" => {
-            if let Some(argument) = node.child_by_field_name("argument") {
-                dependencies.push(Dependency::new(
-                    file_path,
-                    node_text(argument, source_code),
-                    DependencyKind::Use,
-                ));
-            }
-            Visit::Skip
-        }
-        "struct_item" | "enum_item" => {
-            if let Some(name) = node.child_by_field_name("name") {
-                let item_name = node_text(name, source_code);
-                // The item's own name is a `type_identifier` too; skipping that
-                // node avoids a spurious `Item → Item` edge, while a genuine
-                // self-reference such as `Box<Item>` in a field is still kept.
-                for type_identifier in type_identifiers_below(node, Some(name)) {
-                    dependencies.push(Dependency::new(
-                        item_name.as_str(),
-                        node_text(type_identifier, source_code),
-                        DependencyKind::TypeUsage,
-                    ));
+pub(super) fn analyze(root: Node, source_code: &[u8], analysis: &mut FileAnalysis) {
+    // Inline modules (`mod tests { … }`) change what `self` and `super` mean,
+    // so the walk carries the inline module path of every node as an index
+    // into `inline_modules`.
+    let mut inline_modules: Vec<Vec<String>> = vec![Vec::new()];
+    let mut pending: Vec<(Node, usize)> = Vec::new();
+    push_children_reversed(root, 0, &mut pending);
+
+    while let Some((node, module)) = pending.pop() {
+        match node.kind() {
+            "use_declaration" => {
+                if let Some(argument) = node.child_by_field_name("argument") {
+                    let mut paths = Vec::new();
+                    expand_use_tree(argument, &[], source_code, &mut paths);
+                    for path in &mut paths {
+                        path.segments = relative_to_file(
+                            std::mem::take(&mut path.segments),
+                            &inline_modules[module],
+                        );
+                    }
+                    analysis.imports.push(Import {
+                        text: node_text(argument, source_code),
+                        kind: DependencyKind::Use,
+                        paths,
+                    });
                 }
             }
-            Visit::Skip
+            "mod_item" => {
+                if let (Some(name), Some(body)) = (
+                    node.child_by_field_name("name"),
+                    node.child_by_field_name("body"),
+                ) {
+                    let mut path = inline_modules[module].clone();
+                    path.push(node_text(name, source_code));
+                    inline_modules.push(path);
+                    push_children_reversed(body, inline_modules.len() - 1, &mut pending);
+                }
+            }
+            "struct_item" | "enum_item" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    let item_name = node_text(name, source_code);
+                    analysis.declared_types.push(item_name.clone());
+                    // The item's own name is a `type_identifier` too; skipping that
+                    // node avoids a spurious `Item → Item` usage, while a genuine
+                    // self-reference such as `Box<Item>` in a field is still kept.
+                    for type_identifier in type_identifiers_below(node, Some(name)) {
+                        analysis.type_usages.push(TypeUsage {
+                            declaring_type: item_name.clone(),
+                            used_type: relative_to_file(
+                                used_type_path(type_identifier, source_code),
+                                &inline_modules[module],
+                            ),
+                        });
+                    }
+                }
+            }
+            kind => {
+                if matches!(kind, "trait_item" | "type_item" | "union_item")
+                    && let Some(name) = node.child_by_field_name("name")
+                {
+                    analysis.declared_types.push(node_text(name, source_code));
+                }
+                push_children_reversed(node, module, &mut pending);
+            }
         }
-        _ => Visit::Descend,
-    });
+    }
+}
+
+fn push_children_reversed<'tree>(
+    node: Node<'tree>,
+    module: usize,
+    pending: &mut Vec<(Node<'tree>, usize)>,
+) {
+    let mut cursor = node.walk();
+    let start = pending.len();
+    pending.extend(node.children(&mut cursor).map(|child| (child, module)));
+    pending[start..].reverse();
+}
+
+/// `Transport` → `["Transport"]`; the name of `usb::Transport` → `["usb", "Transport"]`.
+fn used_type_path(type_identifier: Node, source_code: &[u8]) -> Vec<String> {
+    if let Some(parent) = type_identifier.parent()
+        && parent.kind() == "scoped_type_identifier"
+        && parent
+            .child_by_field_name("name")
+            .is_some_and(|name| name.id() == type_identifier.id())
+    {
+        return split_path(&node_text(parent, source_code), "::");
+    }
+    vec![node_text(type_identifier, source_code)]
+}
+
+/// Expands a use tree into one path per imported name:
+/// `crate::m::{self, a, b as c, d::*}` → `crate::m`, `crate::m::a`, `crate::m::b` (as `c`), `crate::m::d::*`.
+fn expand_use_tree(node: Node, prefix: &[String], source_code: &[u8], paths: &mut Vec<ImportPath>) {
+    let with_prefix = |text: &str| {
+        let mut segments = prefix.to_vec();
+        segments.extend(split_path(text, "::"));
+        segments
+    };
+    match node.kind() {
+        "scoped_use_list" => {
+            let next_prefix = match node.child_by_field_name("path") {
+                Some(path) => with_prefix(&node_text(path, source_code)),
+                None => prefix.to_vec(),
+            };
+            if let Some(list) = node.child_by_field_name("list") {
+                expand_use_tree(list, &next_prefix, source_code, paths);
+            }
+        }
+        "use_list" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if child.kind() == "self" {
+                    paths.push(ImportPath::absolute(prefix.to_vec()));
+                } else {
+                    expand_use_tree(child, prefix, source_code, paths);
+                }
+            }
+        }
+        "use_as_clause" => {
+            let segments = node
+                .child_by_field_name("path")
+                .map(|path| with_prefix(&node_text(path, source_code)))
+                .unwrap_or_else(|| prefix.to_vec());
+            let alias = node
+                .child_by_field_name("alias")
+                .map(|alias| node_text(alias, source_code))
+                .filter(|alias| alias != "_");
+            paths.push(ImportPath {
+                alias,
+                ..ImportPath::absolute(segments)
+            });
+        }
+        "use_wildcard" => {
+            let text = node_text(node, source_code);
+            paths.push(ImportPath {
+                wildcard: true,
+                ..ImportPath::absolute(with_prefix(text.trim_end_matches('*')))
+            });
+        }
+        "comment" | "line_comment" | "block_comment" => {}
+        _ => paths.push(ImportPath::absolute(with_prefix(&node_text(
+            node,
+            source_code,
+        )))),
+    }
+}
+
+/// Rewrites `self`/`super` paths written inside inline modules so they are
+/// relative to the file's own module: inside `mod tests`, `super::*` becomes `self::*`.
+fn relative_to_file(segments: Vec<String>, inline_module: &[String]) -> Vec<String> {
+    if inline_module.is_empty() {
+        return segments;
+    }
+    match segments.first().map(String::as_str) {
+        Some("self") => ["self".to_owned()]
+            .into_iter()
+            .chain(inline_module.iter().cloned())
+            .chain(segments.into_iter().skip(1))
+            .collect(),
+        Some("super") => {
+            let supers = segments
+                .iter()
+                .take_while(|segment| *segment == "super")
+                .count();
+            let rest = segments.into_iter().skip(supers);
+            if supers <= inline_module.len() {
+                ["self".to_owned()]
+                    .into_iter()
+                    .chain(
+                        inline_module[..inline_module.len() - supers]
+                            .iter()
+                            .cloned(),
+                    )
+                    .chain(rest)
+                    .collect()
+            } else {
+                std::iter::repeat_n("super".to_owned(), supers - inline_module.len())
+                    .chain(rest)
+                    .collect()
+            }
+        }
+        _ => segments,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::dependency::DependencyKind;
-    use crate::language::{Language, extract_dependencies};
+    use crate::analysis::{FileAnalysis, ImportPath};
+    use crate::language::{Language, analyze_file};
 
-    fn extract(source_code: &str) -> Vec<(String, String, DependencyKind)> {
-        extract_dependencies(Language::Rust, source_code.as_bytes(), "src/lib.rs")
-            .into_iter()
-            .map(|dependency| (dependency.source, dependency.target, dependency.kind))
+    fn analyze(source_code: &str) -> FileAnalysis {
+        analyze_file(Language::Rust, source_code.as_bytes(), "src/lib.rs")
+    }
+
+    fn segments(text: &str) -> Vec<String> {
+        text.split("::").map(str::to_owned).collect()
+    }
+
+    fn usages(analysis: &FileAnalysis) -> Vec<(String, String)> {
+        analysis
+            .type_usages
+            .iter()
+            .map(|usage| (usage.declaring_type.clone(), usage.used_type.join("::")))
             .collect()
     }
 
-    fn usage(source: &str, target: &str) -> (String, String, DependencyKind) {
-        (
-            source.to_owned(),
-            target.to_owned(),
-            DependencyKind::TypeUsage,
-        )
+    fn usage(declaring_type: &str, used_type: &str) -> (String, String) {
+        (declaring_type.to_owned(), used_type.to_owned())
     }
 
     #[test]
-    fn use_declarations_keep_their_argument_text() {
+    fn use_trees_expand_into_one_path_per_name() {
+        let analysis = analyze("use crate::m::{self, a, b as c, d::*, e::{f, g}};\nuse std::fmt;");
         assert_eq!(
-            extract("use crate::{a, b};\nfn f() { use std::fmt; }"),
+            analysis.imports[0].text,
+            "crate::m::{self, a, b as c, d::*, e::{f, g}}"
+        );
+        assert_eq!(
+            analysis.imports[0].paths,
             [
+                ImportPath::absolute(segments("crate::m")),
+                ImportPath::absolute(segments("crate::m::a")),
+                ImportPath {
+                    alias: Some("c".to_owned()),
+                    ..ImportPath::absolute(segments("crate::m::b"))
+                },
+                ImportPath {
+                    wildcard: true,
+                    ..ImportPath::absolute(segments("crate::m::d"))
+                },
+                ImportPath::absolute(segments("crate::m::e::f")),
+                ImportPath::absolute(segments("crate::m::e::g")),
+            ]
+        );
+        assert_eq!(
+            analysis.imports[1].paths,
+            [ImportPath::absolute(segments("std::fmt"))]
+        );
+    }
+
+    #[test]
+    fn paths_inside_inline_modules_are_relative_to_the_file() {
+        let analysis = analyze(
+            "mod tests { use super::*; use super::super::x; mod deeper { use super::super::y; use self::z; } }",
+        );
+        let paths: Vec<(String, bool)> = analysis
+            .imports
+            .iter()
+            .map(|import| {
                 (
-                    "src/lib.rs".to_owned(),
-                    "crate::{a, b}".to_owned(),
-                    DependencyKind::Use
-                ),
-                (
-                    "src/lib.rs".to_owned(),
-                    "std::fmt".to_owned(),
-                    DependencyKind::Use
+                    import.paths[0].segments.join("::"),
+                    import.paths[0].wildcard,
                 )
+            })
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                ("self".to_owned(), true),
+                ("super::x".to_owned(), false),
+                ("self::y".to_owned(), false),
+                ("self::tests::deeper::z".to_owned(), false),
             ]
         );
     }
 
     #[test]
     fn items_do_not_depend_on_their_own_name() {
+        let analysis =
+            analyze("struct S { x: T, y: Vec<U> }\nenum E { A(F) }\ntrait Tr {}\ntype Alias = u8;");
+        assert_eq!(analysis.declared_types, ["S", "E", "Tr", "Alias"]);
         assert_eq!(
-            extract("struct S { x: T, y: Vec<U> }\nenum E { A(F) }"),
+            usages(&analysis),
             [
                 usage("S", "T"),
                 usage("S", "Vec"),
@@ -93,13 +289,16 @@ mod tests {
     }
 
     #[test]
-    fn genuine_self_references_are_kept() {
+    fn genuine_self_references_and_qualified_types_are_kept() {
         assert_eq!(
-            extract("struct Node { next: Option<Box<Node>> }"),
+            usages(&analyze(
+                "struct Node { next: Option<Box<Node>>, transport: usb::Transport }"
+            )),
             [
                 usage("Node", "Option"),
                 usage("Node", "Box"),
-                usage("Node", "Node")
+                usage("Node", "Node"),
+                usage("Node", "usb::Transport")
             ]
         );
     }

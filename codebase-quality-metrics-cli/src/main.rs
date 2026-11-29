@@ -12,7 +12,8 @@ use codebase_quality_metrics::commits::{
     filter_changes,
 };
 use codebase_quality_metrics::{
-    Dependency, Language, create_report, dependency_graph, extract_dependencies,
+    FileAnalysis, Language, Resolution, analyze_file, create_report, dependency_graph,
+    resolve_dependencies,
 };
 use ignore::WalkBuilder;
 use serde::Serialize;
@@ -29,11 +30,15 @@ struct Arguments {
 
 #[derive(Subcommand)]
 enum Command {
-    /// List the dependencies found in Java, JavaScript, TypeScript, Python and Rust files.
+    /// Per-file imports, declared types and type usages, before resolution.
+    Analyses { directory: PathBuf },
+    /// File-to-file dependencies of Java, JavaScript, TypeScript, Python and
+    /// Rust files, with external and unresolved imports.
     Dependencies { directory: PathBuf },
-    /// Rank files and types by incoming/outgoing dependencies, with statistics and cycles.
+    /// Rank files by incoming/outgoing dependencies, with statistics, cycles
+    /// and external packages.
     Report { directory: PathBuf },
-    /// Dependency graph nodes and edges, with coupling flags and layout positions.
+    /// File dependency graph nodes and edges, with coupling flags and layout positions.
     Graph {
         directory: PathBuf,
         /// Seed for the starting positions of the layout.
@@ -66,11 +71,15 @@ struct CommitHistory {
 
 fn main() -> Result<()> {
     match Arguments::parse().command {
-        Command::Dependencies { directory } => print_json(&scan_directory(&directory)?),
-        Command::Report { directory } => print_json(&create_report(&scan_directory(&directory)?)),
-        Command::Graph { directory, seed } => {
-            print_json(&dependency_graph(&scan_directory(&directory)?, seed))
+        Command::Analyses { directory } => print_json(&scan_directory(&directory)?.analyses),
+        Command::Dependencies { directory } => print_json(&resolve_directory(&directory)?),
+        Command::Report { directory } => {
+            print_json(&create_report(&resolve_directory(&directory)?))
         }
+        Command::Graph { directory, seed } => print_json(&dependency_graph(
+            &resolve_directory(&directory)?.dependencies,
+            seed,
+        )),
         Command::Commits {
             log,
             top,
@@ -90,13 +99,26 @@ fn main() -> Result<()> {
     }
 }
 
-/// Extracts dependencies from every supported file under `directory`, skipping
-/// hidden and git-ignored paths, with sources relative to `directory`.
-fn scan_directory(directory: &Path) -> Result<Vec<Dependency>> {
+/// Every file under `directory` (hidden and git-ignored paths skipped), and
+/// the analyses of those in a supported language. Paths are relative to `directory`.
+struct ScannedDirectory {
+    paths: Vec<String>,
+    analyses: Vec<FileAnalysis>,
+}
+
+fn resolve_directory(directory: &Path) -> Result<Resolution> {
+    let scanned = scan_directory(directory)?;
+    Ok(resolve_dependencies(&scanned.analyses, &scanned.paths))
+}
+
+fn scan_directory(directory: &Path) -> Result<ScannedDirectory> {
     if !directory.is_dir() {
         bail!("{} is not a directory", directory.display());
     }
-    let mut dependencies = Vec::new();
+    let mut scanned = ScannedDirectory {
+        paths: Vec::new(),
+        analyses: Vec::new(),
+    };
     for entry in WalkBuilder::new(directory)
         .sort_by_file_name(Ord::cmp)
         .build()
@@ -115,20 +137,20 @@ fn scan_directory(directory: &Path) -> Result<Vec<Dependency>> {
             continue;
         }
         let path = entry.path();
-        let Some(language) = Language::from_path(path) else {
-            continue;
-        };
-        let source_code = match fs::read(path) {
-            Ok(source_code) => source_code,
-            Err(error) => {
-                eprintln!("warning: skipping {}: {error}", path.display());
-                continue;
-            }
-        };
         let relative_path = relative_path(directory, path);
-        dependencies.extend(extract_dependencies(language, &source_code, &relative_path));
+        if let Some(language) = Language::from_path(path) {
+            match fs::read(path) {
+                Ok(source_code) => {
+                    scanned
+                        .analyses
+                        .push(analyze_file(language, &source_code, &relative_path))
+                }
+                Err(error) => eprintln!("warning: skipping {}: {error}", path.display()),
+            }
+        }
+        scanned.paths.push(relative_path);
     }
-    Ok(dependencies)
+    Ok(scanned)
 }
 
 /// `path` relative to `directory`, with `/` separators on every platform.

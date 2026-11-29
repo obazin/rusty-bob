@@ -1,32 +1,48 @@
 use tree_sitter::Node;
 
-use super::{Visit, node_text, type_identifiers_below, visit_descendants};
-use crate::dependency::{Dependency, DependencyKind};
+use super::{Visit, node_text, split_path, type_identifiers_below, visit_descendants};
+use crate::analysis::{FileAnalysis, Import, ImportPath, TypeUsage};
+use crate::dependency::DependencyKind;
 
-pub(super) fn extract(
-    root: Node,
-    source_code: &[u8],
-    file_path: &str,
-    dependencies: &mut Vec<Dependency>,
-) {
+const TYPE_DECLARATIONS: [&str; 5] = [
+    "class_declaration",
+    "interface_declaration",
+    "enum_declaration",
+    "record_declaration",
+    "annotation_type_declaration",
+];
+
+pub(super) fn analyze(root: Node, source_code: &[u8], analysis: &mut FileAnalysis) {
+    let mut cursor = root.walk();
+    for child in root.named_children(&mut cursor) {
+        if TYPE_DECLARATIONS.contains(&child.kind())
+            && let Some(name) = child.child_by_field_name("name")
+        {
+            analysis.declared_types.push(node_text(name, source_code));
+        }
+    }
+
     visit_descendants(root, |node| match node.kind() {
+        "package_declaration" => {
+            analysis.package = qualified_name(node, source_code);
+            Visit::Skip
+        }
         "import_declaration" => {
-            if let Some(target) = import_target(node, source_code) {
-                dependencies.push(Dependency::new(file_path, target, DependencyKind::Import));
+            if let Some(import) = import(node, source_code) {
+                analysis.imports.push(import);
             }
             Visit::Skip
         }
-        "class_declaration" | "interface_declaration" => {
+        kind if TYPE_DECLARATIONS.contains(&kind) => {
             if let Some(name) = node.child_by_field_name("name") {
-                let class_name = node_text(name, source_code);
-                // A Java class name is an `identifier`, never a `type_identifier`,
+                let declaring_type = node_text(name, source_code);
+                // A Java type name is an `identifier`, never a `type_identifier`,
                 // so there is no self-reference to exclude.
                 for type_identifier in type_identifiers_below(node, None) {
-                    dependencies.push(Dependency::new(
-                        class_name.as_str(),
-                        node_text(type_identifier, source_code),
-                        DependencyKind::TypeUsage,
-                    ));
+                    analysis.type_usages.push(TypeUsage {
+                        declaring_type: declaring_type.clone(),
+                        used_type: vec![node_text(type_identifier, source_code)],
+                    });
                 }
             }
             Visit::Skip
@@ -35,44 +51,64 @@ pub(super) fn extract(
     });
 }
 
-/// The imported name, e.g. `java.util.List`, or `java.util.*` for on-demand imports.
+/// The `scoped_identifier` or `identifier` child: the dotted name of a package or import.
+fn qualified_name(node: Node, source_code: &[u8]) -> Option<String> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .find(|child| matches!(child.kind(), "scoped_identifier" | "identifier"))
+        .map(|child| node_text(child, source_code))
+}
+
+/// `import a.b.C;`, `import a.b.*;`, `import static a.b.C.member;`.
 ///
-/// The grammar has no field on `import_declaration`; the name is its
+/// The grammar has no field on `import_declaration`: the name is its
 /// `scoped_identifier` or `identifier` child, optionally followed by `asterisk`.
-fn import_target(declaration: Node, source_code: &[u8]) -> Option<String> {
+fn import(declaration: Node, source_code: &[u8]) -> Option<Import> {
+    let name = qualified_name(declaration, source_code)?;
     let mut cursor = declaration.walk();
-    let mut name = None;
-    let mut on_demand = false;
-    for child in declaration.named_children(&mut cursor) {
-        match child.kind() {
-            "scoped_identifier" | "identifier" => name = Some(node_text(child, source_code)),
-            "asterisk" => on_demand = true,
-            _ => {}
-        }
-    }
-    name.map(|name| if on_demand { format!("{name}.*") } else { name })
+    let wildcard = declaration
+        .named_children(&mut cursor)
+        .any(|child| child.kind() == "asterisk");
+    Some(Import {
+        text: if wildcard {
+            format!("{name}.*")
+        } else {
+            name.clone()
+        },
+        kind: DependencyKind::Import,
+        paths: vec![ImportPath {
+            wildcard,
+            ..ImportPath::absolute(split_path(&name, "."))
+        }],
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::dependency::{Dependency, DependencyKind};
-    use crate::language::{Language, extract_dependencies};
+    use crate::analysis::{FileAnalysis, ImportPath};
+    use crate::language::{Language, analyze_file};
 
-    fn extract(source_code: &str) -> Vec<Dependency> {
-        extract_dependencies(Language::Java, source_code.as_bytes(), "src/A.java")
+    fn analyze(source_code: &str) -> FileAnalysis {
+        analyze_file(Language::Java, source_code.as_bytes(), "src/a/A.java")
+    }
+
+    fn segments(text: &str) -> Vec<String> {
+        text.split('.').map(str::to_owned).collect()
     }
 
     #[test]
-    fn imports_have_their_name_as_target() {
-        let dependencies = extract(
-            "import java.util.List;\nimport static org.junit.Assert.*;\nimport java.io.*;\nimport Single;\n",
+    fn imports_have_their_name_and_path() {
+        let analysis = analyze(
+            "package a;\nimport java.util.List;\nimport static org.junit.Assert.*;\nimport java.io.*;\nimport Single;\n",
         );
-        let targets: Vec<&str> = dependencies
+        assert_eq!(analysis.package.as_deref(), Some("a"));
+        let texts: Vec<&str> = analysis
+            .imports
             .iter()
-            .map(|dependency| dependency.target.as_str())
+            .map(|import| import.text.as_str())
             .collect();
         assert_eq!(
-            targets,
+            texts,
             [
                 "java.util.List",
                 "org.junit.Assert.*",
@@ -80,19 +116,29 @@ mod tests {
                 "Single"
             ]
         );
-        assert!(dependencies.iter().all(|dependency| {
-            dependency.source == "src/A.java" && dependency.kind == DependencyKind::Import
-        }));
+        assert_eq!(
+            analysis.imports[1].paths,
+            [ImportPath {
+                wildcard: true,
+                ..ImportPath::absolute(segments("org.junit.Assert"))
+            }]
+        );
+        assert_eq!(
+            analysis.imports[0].paths,
+            [ImportPath::absolute(segments("java.util.List"))]
+        );
     }
 
     #[test]
-    fn class_bodies_yield_type_usages() {
-        let dependencies =
-            extract("class A extends Base { B b; List<C> c; }\ninterface I { D run(); }");
-        let usages: Vec<(&str, &str)> = dependencies
+    fn declarations_and_type_usages() {
+        let analysis = analyze(
+            "class A extends Base { B b; List<C> c; class Inner {} }\ninterface I { D run(); }\nenum E { X; F f; }\nrecord R(G g) {}",
+        );
+        assert_eq!(analysis.declared_types, ["A", "I", "E", "R"]);
+        let usages: Vec<(&str, &str)> = analysis
+            .type_usages
             .iter()
-            .filter(|dependency| dependency.kind == DependencyKind::TypeUsage)
-            .map(|dependency| (dependency.source.as_str(), dependency.target.as_str()))
+            .map(|usage| (usage.declaring_type.as_str(), usage.used_type[0].as_str()))
             .collect();
         assert_eq!(
             usages,
@@ -101,7 +147,9 @@ mod tests {
                 ("A", "B"),
                 ("A", "List"),
                 ("A", "C"),
-                ("I", "D")
+                ("I", "D"),
+                ("E", "F"),
+                ("R", "G")
             ]
         );
     }

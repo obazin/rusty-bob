@@ -9,9 +9,9 @@ Coupling and change-history metrics for a codebase, as pure Rust functions. This
 
 ## What it measures
 
-- **Dependencies**: imports and type usages found with tree-sitter in Java, JavaScript, TypeScript, Python and Rust files (`.java`, `.js`, `.ts`, `.py`, `.rs`). Import targets are the raw text as written (`os`, `'./module'`, `crate::{a, b}`) and are not resolved to files.
-- **Report**: items ranked by outgoing and incoming dependency count, the minimum, maximum, average, quartiles and median of those counts, and every circular dependency of two or more items.
-- **Graph**: the dependency graph as nodes and edges, each node flagged when it belongs to a strongly connected component, with positions from a seeded force-directed layout.
+- **Dependencies**: imports and type usages found with tree-sitter in Java, JavaScript, TypeScript, Python and Rust files (`.java`, `.js`, `.ts`, `.py`, `.rs`), resolved to the files that define them. Imports of anything outside the tree are listed separately as external, by package; imports that look local but match no file are listed as unresolved.
+- **Report**: files ranked by how many distinct files they depend on and are depended on by, the minimum, maximum, average, quartiles and median of those counts, every circular dependency between two or more files, the external packages ranked by how many files import them, and the unresolved imports.
+- **Graph**: the file dependency graph as nodes and edges, each node flagged when it belongs to a strongly connected component, with positions from a seeded force-directed layout.
 - **Commits**: from `git log --name-only --pretty=format:"commit %H"`, how often each file changed, a commits × most-changed-files matrix, and the network of files changed together.
 
 ## Usage
@@ -19,13 +19,25 @@ Coupling and change-history metrics for a codebase, as pure Rust functions. This
 Enter the dev shell with `direnv allow` (or `nix develop`), then:
 
 ```sh
+cargo run --release -- analyses path/to/repository
 cargo run --release -- dependencies path/to/repository
 cargo run --release -- report path/to/repository
 cargo run --release -- graph path/to/repository --seed 0
 git -C path/to/repository log --name-only --pretty=format:"commit %H" | cargo run --release -- commits - --top 20
 ```
 
-`commits` leaves out assets, lock files and configuration by default; pass `--keep-all-files` to keep them.
+`commits` leaves out assets, lock files and configuration by default; pass `--keep-all-files` to keep them. `analyses` prints what each file imports and declares before resolution, which helps explain an unexpected external or unresolved import.
+
+## How imports are resolved
+
+Resolution works from file paths and declarations only; no build configuration (`Cargo.toml`, `tsconfig.json`, `sys.path`, Maven or Gradle source sets) is read.
+
+- **Python**: relative imports start from the importing file's package. Absolute imports match modules under any directory that could be a source root (the tree root, `src/`, …), preferring roots that contain the importing file. `from package import name` resolves to `package/name.py` when `name` is a submodule, else to the package itself.
+- **Java**: fully qualified names come from `package` declarations and top-level types, so any source layout works. `import a.b.*` links to every file of package `a.b`. Type usages resolve through single-type imports, then the file's own package, then on-demand imports.
+- **JavaScript and TypeScript**: relative specifiers follow Node and TypeScript lookup (`./x` → `x.ts`, `x.tsx`, …, `x/index.ts`; `./x.js` → `x.ts`), and bundler suffixes such as `?raw` are ignored. Bare specifiers are packages.
+- **Rust**: a crate is a `src/` directory holding `lib.rs` or `main.rs`, named after the directory above it (`core-lib` → `core_lib`). Paths resolve through `crate::`, `self::`, `super::` (inline `mod` blocks taken into account), child modules and the tree's crates. Type usages resolve through `use` declarations, glob imports and qualified paths.
+
+Known limits: path aliases (`tsconfig.json` `paths`, SvelteKit's `$lib`, webpack aliases) show up as external packages; Rust crates whose Cargo name differs from their directory are not found by name; `mod x;` declarations are not counted as dependencies; `.svelte`, `.vue`, `.jsx`, `.tsx` and `.mjs` files are resolved as targets but not analysed.
 
 ## Differences from tech-debt-insights
 
@@ -37,4 +49,6 @@ git -C path/to/repository log --name-only --pretty=format:"commit %H" | cargo ru
 - Graph nodes carry a `tightly_coupled` flag instead of a colour, so the old mismatched legend is gone.
 - Output is deterministic: ties are ordered by name, cycles start at their smallest member, and layouts are seeded.
 - Statistics fields are named `minimum`, `maximum`, `first_quartile`, `median` and `third_quartile`; the duplicate `percentile2` is gone.
-- Dependency fields are `source`, `target` and `kind`, since type-usage edges link type names rather than files.
+- Dependencies link files to files. Previously targets were raw import text and type usages linked type names, so the graph mixed three kinds of nodes and import cycles between files could not be detected.
+- Counts in the report are distinct files: two files linked by several imports or type usages count once.
+- Dependency fields are `source`, `target` and `kind`.

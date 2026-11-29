@@ -1,0 +1,86 @@
+//! What one source file declares and refers to, before anything is resolved to files.
+
+use serde::Serialize;
+
+use crate::dependency::DependencyKind;
+use crate::language::Language;
+
+/// Everything dependency resolution needs to know about one source file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FileAnalysis {
+    /// Path relative to the analysed root, with `/` separators.
+    pub path: String,
+    pub language: Language,
+    /// Java `package` declaration, if any.
+    pub package: Option<String>,
+    pub imports: Vec<Import>,
+    /// Top-level type names declared in this file (Java classes, interfaces,
+    /// enums, records, annotations; Rust structs, enums, traits, unions, type aliases).
+    pub declared_types: Vec<String>,
+    pub type_usages: Vec<TypeUsage>,
+}
+
+/// One import statement as written, with the module paths it names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Import {
+    /// The imported module as written, e.g. `a.b`, `'./module'`, `crate::{a, b}`.
+    pub text: String,
+    pub kind: DependencyKind,
+    /// One statement can name several paths: `from a import b, c`, `use x::{y, z}`.
+    pub paths: Vec<ImportPath>,
+}
+
+/// A module path named by an import, split into segments.
+///
+/// Resolution tries the full path first and falls back to shorter prefixes,
+/// so a path may end with an item name (`a.b.SomeClass`, `crate::m::Item`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ImportPath {
+    /// Python `a.b` → `["a", "b"]`; JavaScript `'../x/y'` → `["x", "y"]`;
+    /// Rust `super::m` → `["super", "m"]` (Rust keeps `crate`, `self` and `super`).
+    pub segments: Vec<String>,
+    /// 0 for absolute paths. Otherwise 1 for the importing file's own directory
+    /// (Python `.`, JavaScript `./`), plus one per parent (Python `..`, JavaScript `../`).
+    pub relative_level: usize,
+    /// Imports everything from the path: Python `*`, Java `.*`, Rust `::*`.
+    pub wildcard: bool,
+    /// The local name given with `as`, if any.
+    pub alias: Option<String>,
+    /// How many leading segments must name a module for the import to be
+    /// valid; prefix fallback stops there. Python `from a.b import c` → 2
+    /// (`c` may be a submodule or an attribute); `import a.b` → 2. Zero where
+    /// the language does not say.
+    pub minimum_segments: usize,
+}
+
+impl ImportPath {
+    pub fn absolute(segments: Vec<String>) -> Self {
+        Self {
+            segments,
+            relative_level: 0,
+            wildcard: false,
+            alias: None,
+            minimum_segments: 0,
+        }
+    }
+
+    /// The name this path brings into scope: its alias, else its last segment.
+    pub fn local_name(&self) -> Option<&str> {
+        if self.wildcard {
+            return None;
+        }
+        self.alias
+            .as_deref()
+            .or(self.segments.last().map(String::as_str))
+    }
+}
+
+/// A type mentioned inside a type declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TypeUsage {
+    /// The class, interface, struct or enum whose body mentions the type.
+    pub declaring_type: String,
+    /// The type as written, split into path segments: `["Transport"]`, or
+    /// `["usb", "Transport"]` for a qualified Rust path.
+    pub used_type: Vec<String>,
+}
