@@ -39,7 +39,7 @@ cargo run --release -- insights path/to/repository --top 20
 git -C path/to/repository log --name-only --pretty=format:"commit %H" | cargo run --release -- commits - --top 20
 ```
 
-`commits` leaves out assets, lock files and configuration by default; pass `--keep-all-files` to keep them. `insights` runs `git log` in the directory itself; pass `--log` to use a log produced elsewhere. `analyses` prints what each file imports and declares before resolution, which helps explain an unexpected external or unresolved import.
+`commits` leaves out assets, lock files and configuration by default; pass `--keep-all-files` to keep them, and `--repository path/to/repository` to drop files that no longer exist there (deleted, or renamed away). `insights` runs `git log` in the directory itself; pass `--log` to use a log produced elsewhere. `analyses` prints what each file imports and declares before resolution, which helps explain an unexpected external or unresolved import.
 
 ## How imports are resolved
 

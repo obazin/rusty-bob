@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use codebase_quality_metrics::commits::{
     self, ChangeFilter, GIT_LOG_COMMAND, change_frequency, change_matrix, co_change_graph,
-    filter_changes,
+    filter_changes, keep_existing,
 };
 use codebase_quality_metrics::{
     FileAnalysis, InsightOptions, Language, PathAliases, Resolution, ResolutionOptions,
@@ -62,6 +62,10 @@ enum Command {
         /// Keep assets, lock files and configuration instead of filtering them out.
         #[arg(long)]
         keep_all_files: bool,
+        /// Keep only files that still exist in this directory, dropping deleted
+        /// and renamed-away paths. The log's paths must be relative to it.
+        #[arg(long)]
+        repository: Option<PathBuf>,
     },
     /// Hotspots (depended on and frequently changed) and hidden coupling
     /// (changed together without depending on each other), from the source
@@ -106,10 +110,15 @@ fn main() -> Result<()> {
             top,
             seed,
             keep_all_files,
+            repository,
         } => {
             let mut changes = commits::parse_git_log(&read_log(&log)?);
             if !keep_all_files {
                 changes = filter_changes(&changes, &ChangeFilter::default());
+            }
+            if let Some(repository) = repository {
+                let existing = scan_directory(&repository)?.paths;
+                changes = keep_existing(&changes, existing.iter().map(String::as_str));
             }
             print_json(&CommitHistory {
                 change_frequency: change_frequency(&changes),
