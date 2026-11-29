@@ -183,7 +183,7 @@ pub fn resolve_dependencies(
 }
 
 /// `a/b/c.py` → `a/b`; `c.py` → the root, `""`.
-fn parent_directory(path: &str) -> &str {
+pub(crate) fn parent_directory(path: &str) -> &str {
     path.rfind('/').map_or("", |index| &path[..index])
 }
 

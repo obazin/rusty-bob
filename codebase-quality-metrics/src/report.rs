@@ -1,11 +1,11 @@
 //! Coupling report between files: incoming/outgoing dependency counts, their
-//! statistics, cycles, and what the tree depends on outside itself.
+//! statistics, tightly coupled groups, and what the tree depends on outside itself.
 
 use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
-use crate::algorithms::simple_cycles;
+use crate::algorithms::strongly_connected_components;
 use crate::graph::Interner;
 use crate::resolution::{Resolution, UnresolvedImport};
 
@@ -14,13 +14,30 @@ pub struct DependenciesReport {
     pub statistics: StatisticsGroup,
     pub outgoing_dependencies: Vec<DependencyScore>,
     pub incoming_dependencies: Vec<DependencyScore>,
-    /// Elementary cycles of two or more files, each starting at its
-    /// alphabetically smallest member, sorted.
-    pub circular_dependencies: Vec<Vec<String>>,
+    /// Groups of files that all depend on each other, directly or through
+    /// one another (strongly connected components). Groups that stay coupled
+    /// without the module hierarchy come first, largest first.
+    pub tightly_coupled_groups: Vec<CoupledGroup>,
     /// Packages outside the tree, most widely imported first.
     pub external_packages: Vec<ExternalPackage>,
     /// Imports that look local but match no file: worth checking by hand.
     pub unresolved_imports: Vec<UnresolvedImport>,
+}
+
+/// Files caught in dependency cycles with each other: none can be understood,
+/// tested or changed in isolation from the rest of the group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CoupledGroup {
+    /// Sorted.
+    pub files: Vec<String>,
+    /// Distinct file-to-file dependencies inside the group.
+    pub dependency_count: usize,
+    /// The groups that remain once dependencies between a module and its
+    /// parent module are set aside (`lib.rs`/`mod.rs` and their submodules,
+    /// a package's `__init__.py` or a directory's `index.ts` and the files
+    /// beside it). Empty when the group only exists through that hierarchy,
+    /// which is common and usually harmless in Rust.
+    pub without_module_hierarchy: Vec<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -82,7 +99,7 @@ pub fn create_report(resolution: &Resolution) -> DependenciesReport {
         },
         outgoing_dependencies,
         incoming_dependencies,
-        circular_dependencies: circular_dependencies(&edges),
+        tightly_coupled_groups: tightly_coupled_groups(&edges),
         external_packages: external_packages(resolution),
         unresolved_imports: resolution.unresolved_imports.clone(),
     }
@@ -175,28 +192,92 @@ fn quantile(sorted: &[usize], fraction: f64) -> f64 {
     sorted[lower] as f64 + (sorted[upper] as f64 - sorted[lower] as f64) * weight
 }
 
-fn circular_dependencies(edges: &[(&str, &str)]) -> Vec<Vec<String>> {
+fn tightly_coupled_groups(edges: &[(&str, &str)]) -> Vec<CoupledGroup> {
+    let mut groups: Vec<CoupledGroup> = coupled_file_sets(edges)
+        .into_iter()
+        .map(|files| {
+            let members: HashSet<&str> = files.iter().map(String::as_str).collect();
+            let internal: Vec<(&str, &str)> = edges
+                .iter()
+                .copied()
+                .filter(|(source, target)| members.contains(source) && members.contains(target))
+                .collect();
+            let structural: Vec<(&str, &str)> = internal
+                .iter()
+                .copied()
+                .filter(|(source, target)| {
+                    !is_parent_module(source, target) && !is_parent_module(target, source)
+                })
+                .collect();
+            CoupledGroup {
+                dependency_count: internal.len(),
+                without_module_hierarchy: coupled_file_sets(&structural),
+                files,
+            }
+        })
+        .collect();
+    // Groups with cycles beyond the module hierarchy first: those are the actionable ones.
+    let structural_size =
+        |group: &CoupledGroup| group.without_module_hierarchy.first().map_or(0, Vec::len);
+    groups.sort_by(|first, second| {
+        structural_size(second)
+            .cmp(&structural_size(first))
+            .then_with(|| second.files.len().cmp(&first.files.len()))
+            .then_with(|| first.files.cmp(&second.files))
+    });
+    groups
+}
+
+/// Strongly connected components of more than one file, each sorted, largest first.
+fn coupled_file_sets(edges: &[(&str, &str)]) -> Vec<Vec<String>> {
     let mut interner = Interner::default();
-    let edges: Vec<(usize, usize)> = edges
+    let indexed: Vec<(usize, usize)> = edges
         .iter()
         .map(|(source, target)| (interner.index_of(source), interner.index_of(target)))
         .collect();
     let names = interner.into_names();
-    let mut cycles: Vec<Vec<String>> = simple_cycles(names.len(), &edges)
+    let mut sets: Vec<Vec<String>> = strongly_connected_components(names.len(), &indexed)
         .into_iter()
-        .filter(|cycle| cycle.len() > 1)
-        .map(|cycle| {
-            let mut named: Vec<String> =
-                cycle.into_iter().map(|node| names[node].clone()).collect();
-            let smallest = (0..named.len())
-                .min_by(|&first, &second| named[first].cmp(&named[second]))
-                .unwrap_or(0);
-            named.rotate_left(smallest);
-            named
+        .filter(|component| component.len() > 1)
+        .map(|component| {
+            let mut files: Vec<String> = component
+                .into_iter()
+                .map(|node| names[node].clone())
+                .collect();
+            files.sort();
+            files
         })
         .collect();
-    cycles.sort();
-    cycles
+    sets.sort_by(|first, second| {
+        second
+            .len()
+            .cmp(&first.len())
+            .then_with(|| first.cmp(second))
+    });
+    sets
+}
+
+/// Whether `parent` is the module file `child` sits under: `src/lib.rs` or
+/// `src/main.rs` for `src/a.rs`, `src/a.rs` or `src/a/mod.rs` for
+/// `src/a/b.rs`, `pkg/__init__.py` for `pkg/x.py`, `ui/index.ts` for `ui/button.ts`.
+fn is_parent_module(parent: &str, child: &str) -> bool {
+    parent != child
+        && module_directory(parent) == crate::resolution::parent_directory(module_directory(child))
+}
+
+/// The directory a module's submodules live in: `src/a/mod.rs`, `src/lib.rs`,
+/// `pkg/__init__.py` and `ui/index.ts` → their own directory; `src/a/b.rs` → `src/a/b`.
+fn module_directory(path: &str) -> &str {
+    let (directory, file_name) = path.rsplit_once('/').unwrap_or(("", path));
+    let stem = file_name
+        .rsplit_once('.')
+        .map_or(file_name, |(stem, _)| stem);
+    if matches!(stem, "mod" | "lib" | "main" | "__init__" | "index") {
+        directory
+    } else {
+        path.rsplit_once('.')
+            .map_or(path, |(without_extension, _)| without_extension)
+    }
 }
 
 #[cfg(test)]
@@ -249,7 +330,14 @@ mod tests {
             (1.0, 1.0, 1.25)
         );
 
-        assert_eq!(report.circular_dependencies, [["a", "b"]]);
+        assert_eq!(
+            report.tightly_coupled_groups,
+            [CoupledGroup {
+                files: vec!["a".to_owned(), "b".to_owned()],
+                dependency_count: 2,
+                without_module_hierarchy: vec![vec!["a".to_owned(), "b".to_owned()]],
+            }]
+        );
     }
 
     #[test]
@@ -288,7 +376,7 @@ mod tests {
         assert_eq!(report.statistics.outgoing, None);
         assert!(report.outgoing_dependencies.is_empty());
         assert!(report.incoming_dependencies.is_empty());
-        assert!(report.circular_dependencies.is_empty());
+        assert!(report.tightly_coupled_groups.is_empty());
         assert!(report.external_packages.is_empty());
     }
 
@@ -337,8 +425,66 @@ mod tests {
     }
 
     #[test]
-    fn cycles_start_at_their_smallest_name() {
-        let report = create_report(&dependencies(&[("z", "m"), ("m", "b"), ("b", "z")]));
-        assert_eq!(report.circular_dependencies, [["b", "z", "m"]]);
+    fn groups_separate_module_hierarchy_from_real_cycles() {
+        let report = create_report(&dependencies(&[
+            // A crate root and its submodules use each other: hierarchy only.
+            ("src/lib.rs", "src/board.rs"),
+            ("src/board.rs", "src/lib.rs"),
+            ("src/lib.rs", "src/protocol.rs"),
+            ("src/protocol.rs", "src/lib.rs"),
+            // Two sibling submodules depend on each other: a real cycle.
+            ("src/net/client.rs", "src/net/server.rs"),
+            ("src/net/server.rs", "src/net/client.rs"),
+            ("src/net/mod.rs", "src/net/client.rs"),
+            ("src/net/client.rs", "src/net/mod.rs"),
+            // Python package and its module.
+            ("pkg/__init__.py", "pkg/model.py"),
+            ("pkg/model.py", "pkg/__init__.py"),
+        ]));
+        // (files, dependency count, groups without the module hierarchy).
+        type GroupSummary<'a> = (Vec<&'a str>, usize, Vec<Vec<&'a str>>);
+        let groups: Vec<GroupSummary> = report
+            .tightly_coupled_groups
+            .iter()
+            .map(|group| {
+                (
+                    group.files.iter().map(String::as_str).collect(),
+                    group.dependency_count,
+                    group
+                        .without_module_hierarchy
+                        .iter()
+                        .map(|files| files.iter().map(String::as_str).collect())
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                (
+                    vec!["src/net/client.rs", "src/net/mod.rs", "src/net/server.rs"],
+                    4,
+                    vec![vec!["src/net/client.rs", "src/net/server.rs"]]
+                ),
+                (
+                    vec!["src/board.rs", "src/lib.rs", "src/protocol.rs"],
+                    4,
+                    vec![]
+                ),
+                (vec!["pkg/__init__.py", "pkg/model.py"], 2, vec![]),
+            ]
+        );
+    }
+
+    #[test]
+    fn parent_modules_are_recognised_by_path() {
+        assert!(is_parent_module("src/lib.rs", "src/a.rs"));
+        assert!(is_parent_module("src/main.rs", "src/a/mod.rs"));
+        assert!(is_parent_module("src/a.rs", "src/a/b.rs"));
+        assert!(is_parent_module("src/a/mod.rs", "src/a/b.rs"));
+        assert!(is_parent_module("ui/index.ts", "ui/button.ts"));
+        assert!(!is_parent_module("src/a.rs", "src/b.rs"));
+        assert!(!is_parent_module("src/lib.rs", "src/a/b.rs"));
+        assert!(!is_parent_module("src/a/b.rs", "src/a.rs"));
     }
 }
