@@ -1,13 +1,13 @@
 [workspace]
 resolver = "3"
-members = ["codebase-quality-metrics", "codebase-quality-metrics-cli"]
+members = ["rusty-bob", "rusty-bob-cli"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
-codebase-quality-metrics = { path = "codebase-quality-metrics", version = "0.1.0" }
+rusty-bob = { path = "rusty-bob", version = "0.1.0" }
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive", "wrap_help"] }
 ignore = "0.4.35"

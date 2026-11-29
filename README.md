@@ -1,11 +1,11 @@
-# codebase-quality-metrics
+# rusty-bob
 
 Coupling and change-history metrics for a codebase, as pure Rust functions. This is a port of the domain logic of `tech-debt-insights` (Python), without its web API, sessions or storage, and with its rendering replaced by plain data.
 
 ## Workspace
 
-- `codebase-quality-metrics`: the library. Nothing in it touches the filesystem, the network or a clock: it takes source code as bytes and git history as text, and returns data that implements `serde::Serialize`.
-- `codebase-quality-metrics-cli`: the `codebase-quality-metrics` binary. It walks a directory (respecting `.gitignore`, skipping hidden paths) or reads a git log, calls the library and prints JSON.
+- `rusty-bob`: the library. Nothing in it touches the filesystem, the network or a clock: it takes source code as bytes and git history as text, and returns data that implements `serde::Serialize`.
+- `rusty-bob-cli`: the `rusty-bob` binary. It walks a directory (respecting `.gitignore`, skipping hidden paths) or reads a git log, calls the library and prints JSON.
 
 ## Usage
 
@@ -20,9 +20,9 @@ cargo run --release -- insights path/to/repository --top 20
 git -C path/to/repository log --name-only --pretty=format:"commit %H" | cargo run --release -- commits - --top 20
 ```
 
-`commits` leaves out assets, lock files and configuration by default; pass `--keep-all-files` to keep them, and `--repository path/to/repository` to drop files that no longer exist there (deleted, or renamed away). `insights` runs `git log` in the directory itself; pass `--log` to use a log produced elsewhere. `analyses` prints what each file imports and declares before resolution, which helps explain an unexpected external or unresolved import. `codebase-quality-metrics --help` prints the sections below, from "What it measures" on; `-h` gives the short summary.
+`commits` leaves out assets, lock files and configuration by default; pass `--keep-all-files` to keep them, and `--repository path/to/repository` to drop files that no longer exist there (deleted, or renamed away). `insights` runs `git log` in the directory itself; pass `--log` to use a log produced elsewhere. `analyses` prints what each file imports and declares before resolution, which helps explain an unexpected external or unresolved import. `rusty-bob --help` prints the sections below, from "What it measures" on; `-h` gives the short summary.
 
-<!-- cli-help:start: from here to cli-help:end, shown by `codebase-quality-metrics --help` -->
+<!-- cli-help:start: from here to cli-help:end, shown by `rusty-bob --help` -->
 
 ## What it measures
 

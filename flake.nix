@@ -1,5 +1,5 @@
 {
-  description = "codebase-quality-metrics — pure-Rust coupling and change-history metrics for source repositories";
+  description = "rusty-bob — pure-Rust coupling and change-history metrics for source repositories";
 
   # The toolchain pin lives in rust-projects, not here. Do not add a
   # rust-toolchain.toml: the dev shell materializes the shared one at the
@@ -16,16 +16,16 @@
         workspace = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace;
       in
       lib.mkRustProject {
-        name = "codebase-quality-metrics";
+        name = "rusty-bob";
         src = ./.;
 
-        pname = "codebase-quality-metrics";
+        pname = "rusty-bob";
         version = workspace.package.version;
 
         meta = {
           description = "Dependency coupling report, dependency graph and git change-history metrics for a source tree";
-          # The binary the codebase-quality-metrics-cli crate ships.
-          mainProgram = "codebase-quality-metrics";
+          # The binary the rusty-bob-cli crate ships.
+          mainProgram = "rusty-bob";
         };
       }
     );

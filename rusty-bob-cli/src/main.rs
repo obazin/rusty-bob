@@ -1,4 +1,4 @@
-//! Thin I/O shell around the `codebase-quality-metrics` library: walks a
+//! Thin I/O shell around the `rusty-bob` library: walks a
 //! directory or reads a git log, calls the pure functions, prints JSON.
 
 use std::collections::HashSet;
@@ -9,16 +9,16 @@ use std::process;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use codebase_quality_metrics::commits::{
+use ignore::WalkBuilder;
+use rusty_bob::commits::{
     self, ChangeFilter, GIT_LOG_COMMAND, change_frequency, change_matrix, co_change_graph,
     filter_changes, keep_existing,
 };
-use codebase_quality_metrics::{
+use rusty_bob::{
     CargoPackage, FileAnalysis, InsightOptions, Language, PathAliases, Resolution,
     ResolutionOptions, TypeScriptConfig, analyze_file, create_report, dependency_graph, insights,
     parse_cargo_manifest, parse_typescript_config, path_aliases, resolve_dependencies,
 };
-use ignore::WalkBuilder;
 use serde::Serialize;
 
 /// The repository README, whose `cli-help` section `--help` prints.

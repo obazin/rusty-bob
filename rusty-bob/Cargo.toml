@@ -1,5 +1,5 @@
 [package]
-name = "codebase-quality-metrics"
+name = "rusty-bob"
 description = "Pure functions for dependency coupling, dependency graphs and git change-history metrics"
 version.workspace = true
 edition.workspace = true

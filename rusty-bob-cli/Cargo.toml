@@ -1,17 +1,17 @@
 [package]
-name = "codebase-quality-metrics-cli"
-description = "Command-line front end for codebase-quality-metrics: walks a source tree and prints JSON"
+name = "rusty-bob-cli"
+description = "Command-line front end for rusty-bob: walks a source tree and prints JSON"
 version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "codebase-quality-metrics"
+name = "rusty-bob"
 path = "src/main.rs"
 # The binary would collide with the library in cargo doc output.
 doc = false
 
 [dependencies]
-codebase-quality-metrics.workspace = true
+rusty-bob.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 ignore.workspace = true
