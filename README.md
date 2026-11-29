@@ -1,6 +1,6 @@
 # rusty-bob
 
-Coupling and change-history metrics for a codebase, as pure Rust functions. This is a port of the domain logic of `tech-debt-insights` (Python), without its web API, sessions or storage, and with its rendering replaced by plain data.
+Coupling and change-history metrics for a codebase, as pure Rust functions. It started as a port of the domain logic of [tech-debt-insights](https://github.com/obazin/tech-debt-insights) (Python), without its web API, sessions or storage, and with its rendering replaced by plain data.
 
 ## Workspace
 
