@@ -13,6 +13,7 @@ Coupling and change-history metrics for a codebase, as pure Rust functions. This
 - **Report**: files ranked by how many distinct files they depend on and are depended on by, the minimum, maximum, average, quartiles and median of those counts, every circular dependency between two or more files, the external packages ranked by how many files import them, and the unresolved imports.
 - **Graph**: the file dependency graph as nodes and edges, each node flagged when it belongs to a strongly connected component, with positions from a seeded force-directed layout.
 - **Commits**: from `git log --name-only --pretty=format:"commit %H"`, how often each file changed, a commits × most-changed-files matrix, and the network of files changed together.
+- **Insights**: dependencies and history combined. Hotspots are files ranked by incoming dependencies × changes; hidden couplings are pairs of source files changed together in at least 3 commits without either depending on the other, with a strength (the share of the less changed file's commits they share). Only files that exist in the tree count, and commits touching more than 50 files (reformatting, renames) are left out of co-change counts.
 
 ## Reading the results
 
@@ -21,7 +22,7 @@ Tried on seven unrelated projects (Rust, TypeScript and Python; 7 to 47 source f
 - **The most depended-on files are the foundations.** The top of `incoming_dependencies` is what a maintainer would name as the core: the domain types of a music library (pitch, duration), the shared types and error module of an analysis library, the model of a Python tool.
 - **The files with the most outgoing dependencies are the "god modules"**, especially when they are also among the most changed: in one application, the file depending on the most others (29 files) was also the most changed (31 commits).
 - **External packages are accurate**: they list what the code actually relies on, ranked by how many files import each one.
-- **The value is in combining dependencies with change history:**
+- **The value is in combining dependencies with change history**, which the `insights` command does:
   - **Hotspots**, files both heavily depended on and frequently changed (incoming dependencies × changes), pick out exactly the files to worry about: a query module with 7 dependents changed in 19 commits, an application module with 12 dependents changed in 31.
   - **Hidden coupling**, files that often change together without depending on each other, reveals real design issues: three sibling query modules changed together in 7 commits without importing each other, which suggests a missing shared abstraction.
 
@@ -34,10 +35,11 @@ cargo run --release -- analyses path/to/repository
 cargo run --release -- dependencies path/to/repository
 cargo run --release -- report path/to/repository
 cargo run --release -- graph path/to/repository --seed 0
+cargo run --release -- insights path/to/repository --top 20
 git -C path/to/repository log --name-only --pretty=format:"commit %H" | cargo run --release -- commits - --top 20
 ```
 
-`commits` leaves out assets, lock files and configuration by default; pass `--keep-all-files` to keep them. `analyses` prints what each file imports and declares before resolution, which helps explain an unexpected external or unresolved import.
+`commits` leaves out assets, lock files and configuration by default; pass `--keep-all-files` to keep them. `insights` runs `git log` in the directory itself; pass `--log` to use a log produced elsewhere. `analyses` prints what each file imports and declares before resolution, which helps explain an unexpected external or unresolved import.
 
 ## How imports are resolved
 

@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -13,9 +14,9 @@ use codebase_quality_metrics::commits::{
     filter_changes,
 };
 use codebase_quality_metrics::{
-    FileAnalysis, Language, PathAliases, Resolution, ResolutionOptions, TypeScriptConfig,
-    analyze_file, create_report, dependency_graph, parse_typescript_config, path_aliases,
-    resolve_dependencies,
+    FileAnalysis, InsightOptions, Language, PathAliases, Resolution, ResolutionOptions,
+    TypeScriptConfig, analyze_file, create_report, dependency_graph, insights,
+    parse_typescript_config, path_aliases, resolve_dependencies,
 };
 use ignore::WalkBuilder;
 use serde::Serialize;
@@ -62,6 +63,24 @@ enum Command {
         #[arg(long)]
         keep_all_files: bool,
     },
+    /// Hotspots (depended on and frequently changed) and hidden coupling
+    /// (changed together without depending on each other), from the source
+    /// files of a directory and its git history.
+    Insights {
+        directory: PathBuf,
+        /// A git log to use instead of running git in the directory; `-` for standard input.
+        #[arg(long)]
+        log: Option<PathBuf>,
+        /// Number of hotspots and hidden couplings listed.
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+        /// Pairs changed together in fewer commits are not reported.
+        #[arg(long, default_value_t = InsightOptions::default().minimum_co_changes)]
+        minimum_co_changes: usize,
+        /// Commits listing more files are ignored when counting co-changes.
+        #[arg(long, default_value_t = InsightOptions::default().maximum_files_per_commit)]
+        maximum_files_per_commit: usize,
+    },
 }
 
 #[derive(Serialize)]
@@ -98,7 +117,65 @@ fn main() -> Result<()> {
                 co_change_graph: co_change_graph(&changes, seed),
             })
         }
+        Command::Insights {
+            directory,
+            log,
+            top,
+            minimum_co_changes,
+            maximum_files_per_commit,
+        } => {
+            let scanned = scan_directory(&directory)?;
+            let resolution = resolve_scanned(&directory, &scanned);
+            let log = match log {
+                Some(log) => read_log(&log)?,
+                None => git_log(&directory)?,
+            };
+            let source_files: Vec<String> = scanned
+                .analyses
+                .iter()
+                .map(|analysis| analysis.path.clone())
+                .collect();
+            let options = InsightOptions {
+                minimum_co_changes,
+                maximum_files_per_commit,
+            };
+            let mut insights = insights(
+                &resolution,
+                &source_files,
+                &commits::parse_git_log(&log),
+                &options,
+            );
+            insights.hotspots.truncate(top);
+            insights.hidden_couplings.truncate(top);
+            print_json(&insights)
+        }
     }
+}
+
+/// The history of `directory`, with paths relative to it (`--relative`), so
+/// they match the analysed paths even in a subdirectory of the repository.
+fn git_log(directory: &Path) -> Result<String> {
+    let output = process::Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "log",
+            "--relative",
+            "--name-only",
+            "--pretty=format:commit %H",
+        ])
+        .output()
+        .context("running git")?;
+    if !output.status.success() {
+        bail!(
+            "git log failed in {}: {}\npass --log with the output of: {GIT_LOG_COMMAND}",
+            directory.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Every file under `directory` (hidden and git-ignored paths skipped), and
@@ -110,14 +187,14 @@ struct ScannedDirectory {
 
 fn resolve_directory(directory: &Path) -> Result<Resolution> {
     let scanned = scan_directory(directory)?;
+    Ok(resolve_scanned(directory, &scanned))
+}
+
+fn resolve_scanned(directory: &Path, scanned: &ScannedDirectory) -> Resolution {
     let options = ResolutionOptions {
         path_aliases: load_path_aliases(directory, &scanned.paths),
     };
-    Ok(resolve_dependencies(
-        &scanned.analyses,
-        &scanned.paths,
-        &options,
-    ))
+    resolve_dependencies(&scanned.analyses, &scanned.paths, &options)
 }
 
 /// Aliases from every `tsconfig*.json` and `jsconfig.json` of the tree, one

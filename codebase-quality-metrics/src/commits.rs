@@ -1,6 +1,6 @@
 //! Change-history metrics from `git log`: how often files change, and which change together.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::Serialize;
 
@@ -103,6 +103,34 @@ pub fn filter_changes(changes: &[FileChange], filter: &ChangeFilter) -> Vec<File
     changes
         .iter()
         .filter(|change| filter.keeps(&change.path))
+        .cloned()
+        .collect()
+}
+
+/// Keeps only changes to `existing_paths`: files deleted since, or renamed
+/// away from the path they had then, drop out of the history.
+pub fn keep_existing<'a>(
+    changes: &[FileChange],
+    existing_paths: impl IntoIterator<Item = &'a str>,
+) -> Vec<FileChange> {
+    let existing: HashSet<&str> = existing_paths.into_iter().collect();
+    changes
+        .iter()
+        .filter(|change| existing.contains(change.path.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// Drops commits listing more than `maximum_files` files: mass reformatting,
+/// renames and dependency bumps say nothing about which files belong together.
+pub fn without_large_commits(changes: &[FileChange], maximum_files: usize) -> Vec<FileChange> {
+    let mut sizes: HashMap<&str, usize> = HashMap::new();
+    for change in changes {
+        *sizes.entry(change.commit.as_str()).or_default() += 1;
+    }
+    changes
+        .iter()
+        .filter(|change| sizes[change.commit.as_str()] <= maximum_files)
         .cloned()
         .collect()
 }
