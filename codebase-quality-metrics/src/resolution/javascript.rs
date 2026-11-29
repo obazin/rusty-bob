@@ -33,6 +33,15 @@ impl<'a> JavaScriptResolver<'a> {
     /// Relative specifiers resolve from the importing file; bare ones through
     /// the path aliases of the nearest enclosing configuration, else they are
     /// packages (`react`, `@scope/name/sub`).
+    /// The file, and the exported name taken from it.
+    pub(super) fn resolve_with_item(
+        &self,
+        file: &FileAnalysis,
+        path: &ImportPath,
+    ) -> (PathResolution, Option<String>) {
+        (self.resolve(file, path), path.item.clone())
+    }
+
     pub(super) fn resolve(&self, file: &FileAnalysis, path: &ImportPath) -> PathResolution {
         if path.relative_level == 0 {
             if let Some(resolution) = self.resolve_alias(file, path) {

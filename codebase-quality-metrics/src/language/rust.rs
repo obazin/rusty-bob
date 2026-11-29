@@ -24,9 +24,20 @@ pub(super) fn analyze(root: Node, source_code: &[u8], analysis: &mut FileAnalysi
                             &inline_modules[module],
                         );
                     }
+                    // `pub use` (any visibility) at file level re-exports
+                    // the names from this file's module.
+                    let mut cursor = node.walk();
+                    let public = node
+                        .children(&mut cursor)
+                        .any(|child| child.kind() == "visibility_modifier");
+                    let kind = if public && inline_modules[module].is_empty() {
+                        DependencyKind::ReExport
+                    } else {
+                        DependencyKind::Use
+                    };
                     analysis.imports.push(Import {
                         text: node_text(argument, source_code),
-                        kind: DependencyKind::Use,
+                        kind,
                         paths,
                     });
                 }
@@ -45,7 +56,9 @@ pub(super) fn analyze(root: Node, source_code: &[u8], analysis: &mut FileAnalysi
             "struct_item" | "enum_item" => {
                 if let Some(name) = node.child_by_field_name("name") {
                     let item_name = node_text(name, source_code);
-                    analysis.declared_types.push(item_name.clone());
+                    if is_top_level(node) {
+                        analysis.declarations.push(item_name.clone());
+                    }
                     // The item's own name is a `type_identifier` too; skipping that
                     // node avoids a spurious `Item → Item` usage, while a genuine
                     // self-reference such as `Box<Item>` in a field is still kept.
@@ -61,15 +74,29 @@ pub(super) fn analyze(root: Node, source_code: &[u8], analysis: &mut FileAnalysi
                 }
             }
             kind => {
-                if matches!(kind, "trait_item" | "type_item" | "union_item")
+                if matches!(
+                    kind,
+                    "trait_item"
+                        | "type_item"
+                        | "union_item"
+                        | "function_item"
+                        | "const_item"
+                        | "static_item"
+                ) && is_top_level(node)
                     && let Some(name) = node.child_by_field_name("name")
                 {
-                    analysis.declared_types.push(node_text(name, source_code));
+                    analysis.declarations.push(node_text(name, source_code));
                 }
                 push_children_reversed(node, module, &mut pending);
             }
         }
     }
+}
+
+/// Declared directly in the file's module, not in an inline module or a function body.
+fn is_top_level(node: Node) -> bool {
+    node.parent()
+        .is_some_and(|parent| parent.kind() == "source_file")
 }
 
 fn push_children_reversed<'tree>(
@@ -194,6 +221,7 @@ fn relative_to_file(segments: Vec<String>, inline_module: &[String]) -> Vec<Stri
 #[cfg(test)]
 mod tests {
     use crate::analysis::{FileAnalysis, ImportPath};
+    use crate::dependency::DependencyKind;
     use crate::language::{Language, analyze_file};
 
     fn analyze(source_code: &str) -> FileAnalysis {
@@ -214,6 +242,24 @@ mod tests {
 
     fn usage(declaring_type: &str, used_type: &str) -> (String, String) {
         (declaring_type.to_owned(), used_type.to_owned())
+    }
+
+    #[test]
+    fn public_uses_are_re_exports() {
+        let analysis = analyze(
+            "pub use crate::m::A;\npub(crate) use b::*;\nuse c::D;\nmod tests { pub use super::*; }",
+        );
+        let kinds: Vec<DependencyKind> =
+            analysis.imports.iter().map(|import| import.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                DependencyKind::ReExport,
+                DependencyKind::ReExport,
+                DependencyKind::Use,
+                DependencyKind::Use
+            ]
+        );
     }
 
     #[test]
@@ -274,9 +320,10 @@ mod tests {
 
     #[test]
     fn items_do_not_depend_on_their_own_name() {
-        let analysis =
-            analyze("struct S { x: T, y: Vec<U> }\nenum E { A(F) }\ntrait Tr {}\ntype Alias = u8;");
-        assert_eq!(analysis.declared_types, ["S", "E", "Tr", "Alias"]);
+        let analysis = analyze(
+            "struct S { x: T, y: Vec<U> }\nenum E { A(F) }\ntrait Tr {}\ntype Alias = u8;\nfn run() { struct Local; }\nconst C: u8 = 1;\nmod inner { pub struct Hidden; }",
+        );
+        assert_eq!(analysis.declarations, ["S", "E", "Tr", "Alias", "run", "C"]);
         assert_eq!(
             usages(&analysis),
             [

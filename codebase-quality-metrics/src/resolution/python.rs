@@ -60,66 +60,87 @@ impl<'a> PythonResolver<'a> {
         }
     }
 
-    /// Longest importable prefix of the path wins: `from a.b import c` is
-    /// `a/b/c.py` when `c` is a submodule, else `a/b.py` or `a/b/__init__.py`.
+    #[cfg(test)]
     pub(super) fn resolve(&self, file: &FileAnalysis, path: &ImportPath) -> PathResolution {
+        self.resolve_with_item(file, path).0
+    }
+
+    /// Longest importable prefix of the path wins: `from a.b import c` is
+    /// `a/b/c.py` when `c` is a submodule, else `a/b.py` or `a/b/__init__.py`
+    /// with `c` as the item, an attribute of that module.
+    pub(super) fn resolve_with_item(
+        &self,
+        file: &FileAnalysis,
+        path: &ImportPath,
+    ) -> (PathResolution, Option<String>) {
         let segments: Vec<&str> = path.segments.iter().map(String::as_str).collect();
         let minimum = path.minimum_segments.min(segments.len());
+        let item_after = |length: usize| segments.get(length).map(|item| (*item).to_owned());
         if path.relative_level > 0 {
-            return self.resolve_relative(&file.path, path.relative_level, &segments, minimum);
+            return match self.resolve_relative(&file.path, path.relative_level, &segments, minimum)
+            {
+                Some((target, length)) => (PathResolution::Files(vec![target]), item_after(length)),
+                None => (PathResolution::Unresolved, None),
+            };
         }
         for length in (minimum.max(1)..=segments.len()).rev() {
             let Some(candidates) = self.modules.get(&segments[..length].join(".")) else {
                 continue;
             };
-            return match choose(candidates, &file.path, length) {
-                Some(target) => PathResolution::Files(vec![target.to_owned()]),
+            let resolution = match choose(candidates, &file.path, length) {
+                Some(target) => {
+                    return (
+                        PathResolution::Files(vec![target.to_owned()]),
+                        item_after(length),
+                    );
+                }
                 // Several local modules match: refuse to guess.
                 None if length > 1 => PathResolution::Unresolved,
                 // A lone top-level name matching a module outside the importer's
                 // source roots is more likely an installed package of the same name.
                 None => PathResolution::External(segments[0].to_owned()),
             };
+            return (resolution, None);
         }
         let Some(package) = segments.first() else {
-            return PathResolution::Unresolved;
+            return (PathResolution::Unresolved, None);
         };
         // `import local.missing` where `local` is a package of the tree: local, but absent.
         let local_package = self
             .names
             .get(*package)
             .is_some_and(|roots| roots.iter().any(|root| encloses(root, &file.path)));
-        if local_package {
+        let resolution = if local_package {
             PathResolution::Unresolved
         } else {
             PathResolution::External((*package).to_owned())
-        }
+        };
+        (resolution, None)
     }
 
+    /// The module file and how many segments it consumed.
     fn resolve_relative(
         &self,
         file: &str,
         relative_level: usize,
         segments: &[&str],
         minimum: usize,
-    ) -> PathResolution {
-        let Some(base) = relative_base(file, relative_level) else {
-            return PathResolution::Unresolved;
-        };
+    ) -> Option<(String, usize)> {
+        let base = relative_base(file, relative_level)?;
         for length in (minimum..=segments.len()).rev() {
             let module = join(base, segments[..length].iter().copied());
             if length > 0 {
                 let module_file = format!("{module}.py");
                 if self.known.contains(module_file.as_str()) {
-                    return PathResolution::Files(vec![module_file]);
+                    return Some((module_file, length));
                 }
             }
             let package_file = join(&module, ["__init__.py"]);
             if self.known.contains(package_file.as_str()) {
-                return PathResolution::Files(vec![package_file]);
+                return Some((package_file, length));
             }
         }
-        PathResolution::Unresolved
+        None
     }
 }
 

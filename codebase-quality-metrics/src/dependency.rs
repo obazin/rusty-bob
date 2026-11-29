@@ -5,8 +5,14 @@ use serde::Serialize;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct Dependency {
     pub source: String,
+    /// The file defining what is imported: re-exports are followed through.
     pub target: String,
     pub kind: DependencyKind,
+    /// The re-exporting files the import went through, nearest first: an
+    /// import from a barrel `index.ts` or a package `__init__.py` targets the
+    /// defining file and lists the barrel here.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub via: Vec<String>,
 }
 
 impl Dependency {
@@ -15,6 +21,7 @@ impl Dependency {
             source: source.into(),
             target: target.into(),
             kind,
+            via: Vec::new(),
         }
     }
 }
@@ -30,6 +37,8 @@ pub enum DependencyKind {
     Require,
     /// Rust `use a::b;`.
     Use,
+    /// JavaScript/TypeScript `export … from './a'`, Rust `pub use a::b;`.
+    ReExport,
     /// A type mentioned inside a Java type declaration or a Rust struct/enum,
     /// resolved to the file declaring that type.
     TypeUsage,

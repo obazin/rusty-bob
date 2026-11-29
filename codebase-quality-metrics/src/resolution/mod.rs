@@ -11,6 +11,7 @@ mod aliases;
 mod java;
 mod javascript;
 mod python;
+mod re_exports;
 mod rust;
 
 use std::collections::{BTreeSet, HashSet};
@@ -95,10 +96,19 @@ pub fn resolve_dependencies(
     let rust = rust::RustResolver::new(&known, analyses);
 
     let resolve_path = |analysis: &FileAnalysis, path: &ImportPath| match analysis.language {
-        Language::Python => python.resolve(analysis, path),
-        Language::Java => java.resolve(path),
-        Language::JavaScript | Language::TypeScript => javascript.resolve(analysis, path),
-        Language::Rust => rust.resolve(analysis, path),
+        Language::Python => python.resolve_with_item(analysis, path),
+        Language::Java => (java.resolve(path), None),
+        Language::JavaScript | Language::TypeScript => javascript.resolve_with_item(analysis, path),
+        Language::Rust => rust.resolve_with_item(analysis, path),
+    };
+    let follower = re_exports::ReExportFollower::new(analyses, &resolve_path);
+    // Moves a target through re-exports to the file defining `item`.
+    let follow = |target: String, item: Option<&str>| match item {
+        Some(item) => {
+            let followed = follower.follow(&target, item);
+            (followed.target, followed.via)
+        }
+        None => (target, Vec::new()),
     };
     let resolve_type = |analysis: &FileAnalysis, usage: &TypeUsage| match analysis.language {
         Language::Java => java.resolve_type_usage(analysis, usage),
@@ -108,13 +118,15 @@ pub fn resolve_dependencies(
 
     let mut resolution = Resolution::default();
     let mut seen: HashSet<(String, String, DependencyKind)> = HashSet::new();
-    let mut add_dependency = |resolution: &mut Resolution, source: &str, target: String, kind| {
-        if target != source && seen.insert((source.to_owned(), target.clone(), kind)) {
-            resolution
-                .dependencies
-                .push(Dependency::new(source, target, kind));
-        }
-    };
+    let mut add_dependency =
+        |resolution: &mut Resolution, source: &str, (target, via): (String, Vec<String>), kind| {
+            if target != source && seen.insert((source.to_owned(), target.clone(), kind)) {
+                resolution.dependencies.push(Dependency {
+                    via,
+                    ..Dependency::new(source, target, kind)
+                });
+            }
+        };
 
     for analysis in analyses {
         for import in &analysis.imports {
@@ -122,15 +134,16 @@ pub fn resolve_dependencies(
             let mut unresolved = false;
             for path in &import.paths {
                 match resolve_path(analysis, path) {
-                    PathResolution::Files(targets) => {
+                    (PathResolution::Files(targets), item) => {
                         for target in targets {
-                            add_dependency(&mut resolution, &analysis.path, target, import.kind);
+                            let followed = follow(target, item.as_deref());
+                            add_dependency(&mut resolution, &analysis.path, followed, import.kind);
                         }
                     }
-                    PathResolution::External(package) => {
+                    (PathResolution::External(package), _) => {
                         packages.insert(package);
                     }
-                    PathResolution::Unresolved => unresolved = true,
+                    (PathResolution::Unresolved, _) => unresolved = true,
                 }
             }
             for package in packages {
@@ -151,10 +164,11 @@ pub fn resolve_dependencies(
         }
         for usage in &analysis.type_usages {
             if let Some(target) = resolve_type(analysis, usage) {
+                let followed = follow(target, usage.used_type.last().map(String::as_str));
                 add_dependency(
                     &mut resolution,
                     &analysis.path,
-                    target,
+                    followed,
                     DependencyKind::TypeUsage,
                 );
             }
@@ -219,6 +233,147 @@ fn relative_base(file: &str, relative_level: usize) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::language::analyze_file;
+
+    /// Resolves a small tree given as `(path, source code)` pairs.
+    fn resolve_tree(files: &[(&str, &str)]) -> Vec<(String, String, Vec<String>)> {
+        let analyses: Vec<FileAnalysis> = files
+            .iter()
+            .filter_map(|(path, source_code)| {
+                let language = Language::from_path(std::path::Path::new(path))?;
+                Some(analyze_file(language, source_code.as_bytes(), path))
+            })
+            .collect();
+        let known: Vec<String> = files.iter().map(|(path, _)| (*path).to_owned()).collect();
+        resolve_dependencies(&analyses, &known, &ResolutionOptions::default())
+            .dependencies
+            .into_iter()
+            .map(|dependency| (dependency.source, dependency.target, dependency.via))
+            .collect()
+    }
+
+    fn edge(source: &str, target: &str, via: &[&str]) -> (String, String, Vec<String>) {
+        (
+            source.to_owned(),
+            target.to_owned(),
+            via.iter().map(|file| (*file).to_owned()).collect(),
+        )
+    }
+
+    #[test]
+    fn typescript_barrels_are_followed_to_the_defining_file() {
+        let dependencies = resolve_tree(&[
+            (
+                "src/app.ts",
+                "import { Button, Card, theme } from './ui';\nimport * as everything from './ui';\nimport Logo from './ui/logo';",
+            ),
+            (
+                "src/ui/index.ts",
+                "export { default as Button } from './button';\nexport * from './cards';\nexport const theme = 'dark';",
+            ),
+            ("src/ui/button.ts", "export default function Button() {}"),
+            ("src/ui/cards/index.ts", "export { Card } from './card';"),
+            ("src/ui/cards/card.ts", "export class Card {}"),
+            ("src/ui/logo.ts", "export default 'logo';"),
+        ]);
+        assert_eq!(
+            dependencies,
+            [
+                edge("src/app.ts", "src/ui/button.ts", &["src/ui/index.ts"]),
+                edge(
+                    "src/app.ts",
+                    "src/ui/cards/card.ts",
+                    &["src/ui/index.ts", "src/ui/cards/index.ts"]
+                ),
+                // Declared by the barrel itself, or imported as a whole: the barrel is the target.
+                edge("src/app.ts", "src/ui/index.ts", &[]),
+                edge("src/app.ts", "src/ui/logo.ts", &[]),
+                edge("src/ui/index.ts", "src/ui/button.ts", &[]),
+                edge("src/ui/index.ts", "src/ui/cards/index.ts", &[]),
+                edge("src/ui/cards/index.ts", "src/ui/cards/card.ts", &[]),
+            ]
+        );
+    }
+
+    #[test]
+    fn rust_pub_use_is_followed() {
+        let dependencies = resolve_tree(&[
+            (
+                "core/src/lib.rs",
+                "mod ptp;\nmod usb;\npub use ptp::Reader;\npub use usb::*;\npub fn version() {}",
+            ),
+            ("core/src/ptp.rs", "pub struct Reader;"),
+            ("core/src/usb.rs", "pub struct Transport;"),
+            (
+                "cli/src/main.rs",
+                "use core::{Reader, Transport, version};\nstruct App { reader: core::Reader }",
+            ),
+        ]);
+        assert_eq!(
+            dependencies,
+            [
+                edge("core/src/lib.rs", "core/src/ptp.rs", &[]),
+                edge("core/src/lib.rs", "core/src/usb.rs", &[]),
+                edge("cli/src/main.rs", "core/src/ptp.rs", &["core/src/lib.rs"]),
+                edge("cli/src/main.rs", "core/src/usb.rs", &["core/src/lib.rs"]),
+                edge("cli/src/main.rs", "core/src/lib.rs", &[]),
+                // The type usage `core::Reader` is followed the same way.
+                edge("cli/src/main.rs", "core/src/ptp.rs", &["core/src/lib.rs"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn python_package_imports_are_followed() {
+        let dependencies = resolve_tree(&[
+            (
+                "app.py",
+                "from domain.lang import InternalDependency, parse_project\nfrom domain.lang import java",
+            ),
+            (
+                "domain/lang/__init__.py",
+                "from .base import InternalDependency\nfrom . import java\nfrom .helpers import *\n",
+            ),
+            (
+                "domain/lang/base.py",
+                "class InternalDependency:\n    pass\n",
+            ),
+            ("domain/lang/java.py", "X = 1\n"),
+            ("domain/lang/helpers.py", "def parse_project():\n    pass\n"),
+        ]);
+        assert_eq!(
+            dependencies,
+            [
+                edge(
+                    "app.py",
+                    "domain/lang/base.py",
+                    &["domain/lang/__init__.py"]
+                ),
+                edge(
+                    "app.py",
+                    "domain/lang/helpers.py",
+                    &["domain/lang/__init__.py"]
+                ),
+                edge("app.py", "domain/lang/java.py", &[]),
+                edge("domain/lang/__init__.py", "domain/lang/base.py", &[]),
+                edge("domain/lang/__init__.py", "domain/lang/java.py", &[]),
+                edge("domain/lang/__init__.py", "domain/lang/helpers.py", &[]),
+            ]
+        );
+    }
+
+    #[test]
+    fn re_export_cycles_terminate() {
+        let dependencies = resolve_tree(&[
+            ("a.ts", "export { X } from './b';\nimport { Y } from './b';"),
+            ("b.ts", "export { X, Y } from './a';"),
+        ]);
+        assert!(
+            dependencies
+                .iter()
+                .all(|(source, target, _)| source != target)
+        );
+    }
 
     #[test]
     fn path_helpers() {

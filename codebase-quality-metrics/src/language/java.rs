@@ -18,7 +18,7 @@ pub(super) fn analyze(root: Node, source_code: &[u8], analysis: &mut FileAnalysi
         if TYPE_DECLARATIONS.contains(&child.kind())
             && let Some(name) = child.child_by_field_name("name")
         {
-            analysis.declared_types.push(node_text(name, source_code));
+            analysis.declarations.push(node_text(name, source_code));
         }
     }
 
@@ -134,7 +134,7 @@ mod tests {
         let analysis = analyze(
             "class A extends Base { B b; List<C> c; class Inner {} }\ninterface I { D run(); }\nenum E { X; F f; }\nrecord R(G g) {}",
         );
-        assert_eq!(analysis.declared_types, ["A", "I", "E", "R"]);
+        assert_eq!(analysis.declarations, ["A", "I", "E", "R"]);
         let usages: Vec<(&str, &str)> = analysis
             .type_usages
             .iter()

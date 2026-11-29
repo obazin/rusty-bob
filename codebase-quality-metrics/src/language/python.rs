@@ -5,6 +5,10 @@ use crate::analysis::{FileAnalysis, Import, ImportPath};
 use crate::dependency::DependencyKind;
 
 pub(super) fn analyze(root: Node, source_code: &[u8], analysis: &mut FileAnalysis) {
+    let mut cursor = root.walk();
+    for statement in root.named_children(&mut cursor) {
+        declared_names(statement, source_code, &mut analysis.declarations);
+    }
     visit_descendants(root, |node| match node.kind() {
         "import_statement" => {
             let mut cursor = node.walk();
@@ -27,6 +31,45 @@ pub(super) fn analyze(root: Node, source_code: &[u8], analysis: &mut FileAnalysi
         }
         _ => Visit::Descend,
     });
+}
+
+/// Names a top-level statement defines: `class A`, `def f`, decorated
+/// definitions, and plain assignments (`X = 1`, `a, b = …`, `Y: int = 2`).
+fn declared_names(statement: Node, source_code: &[u8], declarations: &mut Vec<String>) {
+    match statement.kind() {
+        "class_definition" | "function_definition" => {
+            if let Some(name) = statement.child_by_field_name("name") {
+                declarations.push(node_text(name, source_code));
+            }
+        }
+        "decorated_definition" => {
+            if let Some(definition) = statement.child_by_field_name("definition") {
+                declared_names(definition, source_code, declarations);
+            }
+        }
+        "expression_statement" => {
+            let mut cursor = statement.walk();
+            for assignment in statement
+                .named_children(&mut cursor)
+                .filter(|child| child.kind() == "assignment")
+            {
+                let Some(left) = assignment.child_by_field_name("left") else {
+                    continue;
+                };
+                if left.kind() == "identifier" {
+                    declarations.push(node_text(left, source_code));
+                } else {
+                    let mut cursor = left.walk();
+                    declarations.extend(
+                        left.named_children(&mut cursor)
+                            .filter(|target| target.kind() == "identifier")
+                            .map(|target| node_text(target, source_code)),
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// A `dotted_name` or `aliased_import` as an absolute path whose every
@@ -152,6 +195,13 @@ mod tests {
         );
         assert_eq!(analysis.imports[2].paths, [path(0, &["a", "b", "c"], 2)]);
         assert_eq!(analysis.imports[3].paths, [path(1, &["d"], 0)]);
+    }
+
+    #[test]
+    fn top_level_declarations() {
+        let source_code = "class A:\n    inner = 1\n@decorator\ndef f():\n    local = 2\nX = 1\na, b = 1, 2\nY: int = 3\nif True:\n    hidden = 4\n";
+        let analysis = analyze_file(Language::Python, source_code.as_bytes(), "m.py");
+        assert_eq!(analysis.declarations, ["A", "f", "X", "a", "b", "Y"]);
     }
 
     #[test]

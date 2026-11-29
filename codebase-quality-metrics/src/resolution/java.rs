@@ -22,7 +22,7 @@ impl JavaResolver {
             .filter(|analysis| analysis.language == Language::Java)
         {
             let package = analysis.package.clone().unwrap_or_default();
-            for declared_type in &analysis.declared_types {
+            for declared_type in &analysis.declarations {
                 types
                     .entry(qualify(&package, declared_type))
                     .or_default()

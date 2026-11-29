@@ -14,9 +14,11 @@ pub struct FileAnalysis {
     /// Java `package` declaration, if any.
     pub package: Option<String>,
     pub imports: Vec<Import>,
-    /// Top-level type names declared in this file (Java classes, interfaces,
-    /// enums, records, annotations; Rust structs, enums, traits, unions, type aliases).
-    pub declared_types: Vec<String>,
+    /// Top-level names this file defines: Java types; Rust types, traits,
+    /// functions, constants and statics; Python classes, functions and
+    /// assigned names; JavaScript/TypeScript declarations, plus `default`
+    /// when the file has a default export.
+    pub declarations: Vec<String>,
     pub type_usages: Vec<TypeUsage>,
 }
 
@@ -27,6 +29,7 @@ pub struct Import {
     pub text: String,
     pub kind: DependencyKind,
     /// One statement can name several paths: `from a import b, c`, `use x::{y, z}`.
+    /// A JavaScript statement gives one path per imported name.
     pub paths: Vec<ImportPath>,
 }
 
@@ -51,6 +54,12 @@ pub struct ImportPath {
     /// (`c` may be a submodule or an attribute); `import a.b` → 2. Zero where
     /// the language does not say.
     pub minimum_segments: usize,
+    /// The exported name taken from the module, for languages that keep it
+    /// apart from the module path: JavaScript `import { A } from './x'` → `A`,
+    /// `import D from './x'` → `default`. `None` for a whole-module import
+    /// (`import * as ns`, `import './x'`, `require`). Python and Rust paths end
+    /// with the name instead.
+    pub item: Option<String>,
 }
 
 impl ImportPath {
@@ -61,16 +70,19 @@ impl ImportPath {
             wildcard: false,
             alias: None,
             minimum_segments: 0,
+            item: None,
         }
     }
 
-    /// The name this path brings into scope: its alias, else its last segment.
+    /// The name this path brings into scope (or exports, for a re-export):
+    /// its alias, else its item, else its last segment.
     pub fn local_name(&self) -> Option<&str> {
         if self.wildcard {
             return None;
         }
         self.alias
             .as_deref()
+            .or(self.item.as_deref())
             .or(self.segments.last().map(String::as_str))
     }
 }

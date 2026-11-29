@@ -66,7 +66,7 @@ pub fn analyze_file(language: Language, source_code: &[u8], path: &str) -> FileA
         language,
         package: None,
         imports: Vec::new(),
-        declared_types: Vec::new(),
+        declarations: Vec::new(),
         type_usages: Vec::new(),
     };
     let mut parser = Parser::new();

@@ -18,7 +18,7 @@ pub(super) struct RustResolver<'a> {
     /// File → `(crate, module path)`, for files inside a crate's `src/`.
     file_modules: HashMap<&'a str, (usize, Vec<String>)>,
     /// File → type names it declares.
-    declared_types: HashMap<&'a str, HashSet<&'a str>>,
+    declarations: HashMap<&'a str, HashSet<&'a str>>,
 }
 
 /// A path resolved to the module file that defines it.
@@ -26,6 +26,8 @@ struct ModuleTarget<'a> {
     crate_index: usize,
     module_path: Vec<String>,
     file: &'a str,
+    /// Path segments beyond the module: the item named inside it, if any.
+    remaining: Vec<String>,
 }
 
 enum Target<'a> {
@@ -105,13 +107,13 @@ impl<'a> RustResolver<'a> {
             file_modules.insert(file, (crate_index, module_path));
         }
 
-        let declared_types = analyses
+        let declarations = analyses
             .iter()
             .filter(|analysis| analysis.language == Language::Rust)
             .map(|analysis| {
                 (
                     analysis.path.as_str(),
-                    analysis.declared_types.iter().map(String::as_str).collect(),
+                    analysis.declarations.iter().map(String::as_str).collect(),
                 )
             })
             .collect();
@@ -120,15 +122,29 @@ impl<'a> RustResolver<'a> {
             crate_names,
             modules,
             file_modules,
-            declared_types,
+            declarations,
         }
     }
 
+    #[cfg(test)]
     pub(super) fn resolve(&self, file: &FileAnalysis, path: &ImportPath) -> PathResolution {
+        self.resolve_with_item(file, path).0
+    }
+
+    /// The module file of the path, and the item it names inside that module
+    /// (`crate::ptp::Reader` → `ptp.rs`, `Reader`).
+    pub(super) fn resolve_with_item(
+        &self,
+        file: &FileAnalysis,
+        path: &ImportPath,
+    ) -> (PathResolution, Option<String>) {
         match self.resolve_path(&file.path, &path.segments) {
-            Target::Module(target) => PathResolution::Files(vec![target.file.to_owned()]),
-            Target::External(name) => PathResolution::External(name),
-            Target::Unresolved => PathResolution::Unresolved,
+            Target::Module(target) => (
+                PathResolution::Files(vec![target.file.to_owned()]),
+                target.remaining.into_iter().next(),
+            ),
+            Target::External(name) => (PathResolution::External(name), None),
+            Target::Unresolved => (PathResolution::Unresolved, None),
         }
     }
 
@@ -190,6 +206,7 @@ impl<'a> RustResolver<'a> {
                     crate_index,
                     module_path,
                     file,
+                    remaining: rest[length..].to_vec(),
                 });
             }
         }
@@ -239,7 +256,7 @@ impl<'a> RustResolver<'a> {
     }
 
     fn declares(&self, file: &str, type_name: &str) -> bool {
-        self.declared_types
+        self.declarations
             .get(file)
             .is_some_and(|declared| declared.contains(type_name))
     }

@@ -7,21 +7,43 @@ use crate::analysis::{FileAnalysis, Import, ImportPath};
 use crate::dependency::DependencyKind;
 
 pub(super) fn analyze(root: Node, source_code: &[u8], analysis: &mut FileAnalysis) {
+    let mut cursor = root.walk();
+    for statement in root.named_children(&mut cursor) {
+        declared_names(statement, source_code, &mut analysis.declarations);
+    }
     visit_descendants(root, |node| match node.kind() {
         "import_statement" => {
             if let Some(source) = import_source(node) {
-                analysis
-                    .imports
-                    .push(module_import(source, source_code, DependencyKind::Import));
+                let names = imported_names(node, source_code);
+                analysis.imports.push(module_import(
+                    source,
+                    source_code,
+                    DependencyKind::Import,
+                    names,
+                ));
             }
             Visit::Skip
         }
+        "export_statement" => match node.child_by_field_name("source") {
+            Some(source) => {
+                let names = re_exported_names(node, source_code);
+                analysis.imports.push(module_import(
+                    source,
+                    source_code,
+                    DependencyKind::ReExport,
+                    names,
+                ));
+                Visit::Skip
+            }
+            None => Visit::Descend,
+        },
         "call_expression" => {
             if let Some(argument) = required_module(node, source_code) {
                 analysis.imports.push(module_import(
                     argument,
                     source_code,
                     DependencyKind::Require,
+                    vec![Name::whole_module()],
                 ));
             }
             // Calls nest: `wrap(require('a'))`, `describe(() => require('b'))`.
@@ -31,12 +53,185 @@ pub(super) fn analyze(root: Node, source_code: &[u8], analysis: &mut FileAnalysi
     });
 }
 
-fn module_import(string: Node, source_code: &[u8], kind: DependencyKind) -> Import {
+/// One name an import or re-export takes from a module.
+struct Name {
+    /// The name exported by the module; `None` for the module as a whole.
+    item: Option<String>,
+    /// The local (or, for a re-export, exported) name, when it differs.
+    alias: Option<String>,
+    /// `export * from './x'`.
+    wildcard: bool,
+}
+
+impl Name {
+    fn whole_module() -> Self {
+        Self {
+            item: None,
+            alias: None,
+            wildcard: false,
+        }
+    }
+}
+
+fn module_import(
+    string: Node,
+    source_code: &[u8],
+    kind: DependencyKind,
+    names: Vec<Name>,
+) -> Import {
     let specifier = unquote(&node_text(string, source_code)).to_owned();
+    let base = specifier_path(&specifier);
     Import {
-        paths: vec![specifier_path(&specifier)],
+        paths: names
+            .into_iter()
+            .map(|name| ImportPath {
+                item: name.item,
+                alias: name.alias,
+                wildcard: name.wildcard,
+                ..base.clone()
+            })
+            .collect(),
         text: specifier,
         kind,
+    }
+}
+
+/// `import D, { A, B as C } from …` → `default` (as `D`), `A`, `B` (as `C`);
+/// `import * as ns from …` and `import './x'` → the whole module.
+fn imported_names(statement: Node, source_code: &[u8]) -> Vec<Name> {
+    let mut cursor = statement.walk();
+    let Some(clause) = statement
+        .named_children(&mut cursor)
+        .find(|child| child.kind() == "import_clause")
+    else {
+        return vec![Name::whole_module()];
+    };
+    let mut names = Vec::new();
+    let mut cursor = clause.walk();
+    for child in clause.named_children(&mut cursor) {
+        match child.kind() {
+            "identifier" => names.push(Name {
+                item: Some("default".to_owned()),
+                alias: Some(node_text(child, source_code)),
+                wildcard: false,
+            }),
+            "namespace_import" => {
+                let mut cursor = child.walk();
+                let alias = child
+                    .named_children(&mut cursor)
+                    .next()
+                    .map(|identifier| node_text(identifier, source_code));
+                names.push(Name {
+                    alias,
+                    ..Name::whole_module()
+                });
+            }
+            "named_imports" => names.extend(specifiers(child, "import_specifier", source_code)),
+            _ => {}
+        }
+    }
+    if names.is_empty() {
+        names.push(Name::whole_module());
+    }
+    names
+}
+
+/// `export { A, B as C } from …` → `A`, `B` (exported as `C`);
+/// `export * as ns from …` → the whole module as `ns`; `export * from …` → a wildcard.
+fn re_exported_names(statement: Node, source_code: &[u8]) -> Vec<Name> {
+    let mut cursor = statement.walk();
+    for child in statement.named_children(&mut cursor) {
+        match child.kind() {
+            "export_clause" => return specifiers(child, "export_specifier", source_code),
+            "namespace_export" => {
+                let mut cursor = child.walk();
+                let alias = child
+                    .named_children(&mut cursor)
+                    .next()
+                    .map(|name| unquote(&node_text(name, source_code)).to_owned());
+                return vec![Name {
+                    alias,
+                    ..Name::whole_module()
+                }];
+            }
+            _ => {}
+        }
+    }
+    vec![Name {
+        wildcard: true,
+        ..Name::whole_module()
+    }]
+}
+
+/// The `import_specifier`s or `export_specifier`s of a clause, with their aliases.
+fn specifiers(clause: Node, kind: &str, source_code: &[u8]) -> Vec<Name> {
+    let mut cursor = clause.walk();
+    clause
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() == kind)
+        .filter_map(|specifier| {
+            let name = specifier.child_by_field_name("name")?;
+            Some(Name {
+                item: Some(unquote(&node_text(name, source_code)).to_owned()),
+                alias: specifier
+                    .child_by_field_name("alias")
+                    .map(|alias| unquote(&node_text(alias, source_code)).to_owned()),
+                wildcard: false,
+            })
+        })
+        .collect()
+}
+
+/// Names a top-level statement makes importable from this file:
+/// declarations (exported or not), `export { a as b }`, and `default`.
+fn declared_names(statement: Node, source_code: &[u8], declarations: &mut Vec<String>) {
+    match statement.kind() {
+        "export_statement" => {
+            if statement.child_by_field_name("source").is_some() {
+                return;
+            }
+            if let Some(declaration) = statement.child_by_field_name("declaration") {
+                declared_names(declaration, source_code, declarations);
+            }
+            let mut cursor = statement.walk();
+            for child in statement.children(&mut cursor) {
+                match child.kind() {
+                    "default" => declarations.push("default".to_owned()),
+                    "export_clause" => declarations.extend(
+                        specifiers(child, "export_specifier", source_code)
+                            .into_iter()
+                            .filter_map(|name| name.alias.or(name.item)),
+                    ),
+                    _ => {}
+                }
+            }
+        }
+        "function_declaration"
+        | "generator_function_declaration"
+        | "class_declaration"
+        | "abstract_class_declaration"
+        | "interface_declaration"
+        | "type_alias_declaration"
+        | "enum_declaration" => {
+            if let Some(name) = statement.child_by_field_name("name") {
+                declarations.push(node_text(name, source_code));
+            }
+        }
+        "lexical_declaration" | "variable_declaration" => {
+            let mut cursor = statement.walk();
+            for declarator in statement
+                .named_children(&mut cursor)
+                .filter(|child| child.kind() == "variable_declarator")
+            {
+                if let Some(name) = declarator
+                    .child_by_field_name("name")
+                    .filter(|name| name.kind() == "identifier")
+                {
+                    declarations.push(node_text(name, source_code));
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -171,6 +366,65 @@ mod tests {
                 owned("./b", DependencyKind::Import),
                 owned("c", DependencyKind::Require)
             ]
+        );
+    }
+
+    #[test]
+    fn names_re_exports_and_declarations() {
+        let source_code = "import D, { A, B as C } from './x';\nimport * as ns from './y';\nimport './side';\nexport { E, F as G } from './e';\nexport * from './all';\nexport * as group from './group';\nexport function f() {}\nexport const h = 1, k = 2;\nexport default class {}\nconst local = 3;\nexport { local as renamed };\ninterface I {}";
+        let analysis = analyze_file(Language::TypeScript, source_code.as_bytes(), "src/index.ts");
+        // (statement text, kind, item, alias, wildcard) for every path.
+        type PathSummary<'a> = (
+            &'a str,
+            DependencyKind,
+            Option<&'a str>,
+            Option<&'a str>,
+            bool,
+        );
+        let paths: Vec<PathSummary> = analysis
+            .imports
+            .iter()
+            .flat_map(|import| {
+                import.paths.iter().map(move |path| {
+                    (
+                        import.text.as_str(),
+                        import.kind,
+                        path.item.as_deref(),
+                        path.alias.as_deref(),
+                        path.wildcard,
+                    )
+                })
+            })
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                (
+                    "./x",
+                    DependencyKind::Import,
+                    Some("default"),
+                    Some("D"),
+                    false
+                ),
+                ("./x", DependencyKind::Import, Some("A"), None, false),
+                ("./x", DependencyKind::Import, Some("B"), Some("C"), false),
+                ("./y", DependencyKind::Import, None, Some("ns"), false),
+                ("./side", DependencyKind::Import, None, None, false),
+                ("./e", DependencyKind::ReExport, Some("E"), None, false),
+                ("./e", DependencyKind::ReExport, Some("F"), Some("G"), false),
+                ("./all", DependencyKind::ReExport, None, None, true),
+                (
+                    "./group",
+                    DependencyKind::ReExport,
+                    None,
+                    Some("group"),
+                    false
+                ),
+            ]
+        );
+        assert_eq!(
+            analysis.declarations,
+            ["f", "h", "k", "default", "local", "renamed", "I"]
         );
     }
 
