@@ -232,9 +232,9 @@ fn relative_to_file(segments: Vec<String>, inline_module: &[String]) -> Vec<Stri
 
 #[cfg(test)]
 mod tests {
-    use crate::analysis::{FileAnalysis, ImportPath};
+    use crate::analysis::{FileAnalysis, ImportPath, Language};
     use crate::dependency::DependencyKind;
-    use crate::language::{Language, analyze_file};
+    use crate::language::analyze_file;
 
     fn analyze(source_code: &str) -> FileAnalysis {
         analyze_file(Language::Rust, source_code.as_bytes(), "src/lib.rs")

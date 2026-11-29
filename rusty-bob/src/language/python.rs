@@ -149,9 +149,9 @@ fn from_import(statement: Node, source_code: &[u8]) -> Option<Import> {
 
 #[cfg(test)]
 mod tests {
-    use crate::analysis::ImportPath;
+    use crate::analysis::{ImportPath, Language};
     use crate::dependency::DependencyKind;
-    use crate::language::{Language, analyze_file};
+    use crate::language::analyze_file;
 
     /// A path at `level` whose first `minimum` segments must be modules.
     fn path(level: usize, segments: &[&str], minimum: usize) -> ImportPath {

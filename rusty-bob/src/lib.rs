@@ -23,11 +23,11 @@ mod report;
 mod resolution;
 
 pub use algorithms::{Position, simple_cycles, spring_layout, strongly_connected_components};
-pub use analysis::{FileAnalysis, Import, ImportPath, TypeUsage};
+pub use analysis::{FileAnalysis, Import, ImportPath, Language, TypeUsage};
 pub use dependency::{Dependency, DependencyKind};
 pub use graph::{DependencyGraph, GraphEdge, GraphNode, dependency_graph};
 pub use insights::{HiddenCoupling, Hotspot, InsightOptions, Insights, insights};
-pub use language::{Language, analyze_file};
+pub use language::analyze_file;
 pub use report::{
     DependenciesReport, DependencyScore, DependencyStatistics, Direction, ExternalPackage,
     StatisticsGroup, create_report,

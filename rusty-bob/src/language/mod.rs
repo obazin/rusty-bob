@@ -5,51 +5,18 @@ mod javascript;
 mod python;
 mod rust;
 
-use std::path::Path;
-
-use serde::Serialize;
 use tree_sitter::{Node, Parser};
 
-use crate::analysis::FileAnalysis;
+use crate::analysis::{FileAnalysis, Language};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Language {
-    Java,
-    JavaScript,
-    TypeScript,
-    Python,
-    Rust,
-}
-
-impl Language {
-    /// Maps a file extension, without the leading dot, to a supported language.
-    pub fn from_extension(extension: &str) -> Option<Self> {
-        match extension {
-            "java" => Some(Self::Java),
-            "js" => Some(Self::JavaScript),
-            "ts" => Some(Self::TypeScript),
-            "py" => Some(Self::Python),
-            "rs" => Some(Self::Rust),
-            _ => None,
-        }
-    }
-
-    /// Maps a path to a supported language by its extension. Does not touch the filesystem.
-    pub fn from_path(path: &Path) -> Option<Self> {
-        path.extension()
-            .and_then(|extension| extension.to_str())
-            .and_then(Self::from_extension)
-    }
-
-    fn grammar(self) -> tree_sitter::Language {
-        match self {
-            Self::Java => tree_sitter_java::LANGUAGE.into(),
-            Self::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
-            Self::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-            Self::Python => tree_sitter_python::LANGUAGE.into(),
-            Self::Rust => tree_sitter_rust::LANGUAGE.into(),
-        }
+/// The tree-sitter grammar parsing `language`.
+fn grammar(language: Language) -> tree_sitter::Language {
+    match language {
+        Language::Java => tree_sitter_java::LANGUAGE.into(),
+        Language::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
+        Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        Language::Python => tree_sitter_python::LANGUAGE.into(),
+        Language::Rust => tree_sitter_rust::LANGUAGE.into(),
     }
 }
 
@@ -71,7 +38,7 @@ pub fn analyze_file(language: Language, source_code: &[u8], path: &str) -> FileA
     };
     let mut parser = Parser::new();
     parser
-        .set_language(&language.grammar())
+        .set_language(&grammar(language))
         .expect("bundled grammars are ABI-compatible with the tree-sitter runtime");
     let Some(tree) = parser.parse(source_code, None) else {
         return analysis;
@@ -145,24 +112,4 @@ fn type_identifiers_below<'tree>(
         }
     });
     identifiers
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn extensions_match_the_original_registry() {
-        assert_eq!(Language::from_extension("java"), Some(Language::Java));
-        assert_eq!(Language::from_extension("js"), Some(Language::JavaScript));
-        assert_eq!(Language::from_extension("ts"), Some(Language::TypeScript));
-        assert_eq!(Language::from_extension("py"), Some(Language::Python));
-        assert_eq!(Language::from_extension("rs"), Some(Language::Rust));
-        assert_eq!(Language::from_extension("tsx"), None);
-        assert_eq!(
-            Language::from_path(Path::new("src/types.d.ts")),
-            Some(Language::TypeScript)
-        );
-        assert_eq!(Language::from_path(Path::new(".py")), None);
-    }
 }

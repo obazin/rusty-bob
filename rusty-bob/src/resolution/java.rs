@@ -3,8 +3,7 @@
 use std::collections::HashMap;
 
 use super::PathResolution;
-use crate::analysis::{FileAnalysis, ImportPath, TypeUsage};
-use crate::language::Language;
+use crate::analysis::{FileAnalysis, ImportPath, Language, TypeUsage};
 
 pub(super) struct JavaResolver {
     /// Fully qualified type name → files declaring it.

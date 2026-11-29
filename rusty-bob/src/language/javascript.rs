@@ -301,9 +301,9 @@ fn required_module<'tree>(call: Node<'tree>, source_code: &[u8]) -> Option<Node<
 #[cfg(test)]
 mod tests {
     use super::specifier_path;
-    use crate::analysis::ImportPath;
+    use crate::analysis::{ImportPath, Language};
     use crate::dependency::DependencyKind;
-    use crate::language::{Language, analyze_file};
+    use crate::language::analyze_file;
 
     fn imports(language: Language, source_code: &str) -> Vec<(String, DependencyKind)> {
         analyze_file(language, source_code.as_bytes(), "src/a.js")

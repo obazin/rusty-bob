@@ -19,9 +19,8 @@ use std::collections::{BTreeSet, HashSet};
 
 use serde::Serialize;
 
-use crate::analysis::{FileAnalysis, ImportPath, TypeUsage};
+use crate::analysis::{FileAnalysis, ImportPath, Language, TypeUsage};
 use crate::dependency::{Dependency, DependencyKind};
-use crate::language::Language;
 
 pub use aliases::{
     PathAliases, PathMapping, TypeScriptConfig, TypeScriptConfigError, parse_typescript_config,

@@ -6,9 +6,8 @@
 use std::collections::{HashMap, HashSet};
 
 use super::PathResolution;
-use crate::analysis::{FileAnalysis, ImportPath};
+use crate::analysis::{FileAnalysis, ImportPath, Language};
 use crate::dependency::DependencyKind;
-use crate::language::Language;
 
 /// Resolves an import path from a file: the target and the item it names there.
 pub(super) type ResolvePath<'a> =

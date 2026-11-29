@@ -1,9 +1,42 @@
 //! What one source file declares and refers to, before anything is resolved to files.
 
+use std::path::Path;
+
 use serde::Serialize;
 
 use crate::dependency::DependencyKind;
-use crate::language::Language;
+
+/// A source language this crate can analyse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    Java,
+    JavaScript,
+    TypeScript,
+    Python,
+    Rust,
+}
+
+impl Language {
+    /// Maps a file extension, without the leading dot, to a supported language.
+    pub fn from_extension(extension: &str) -> Option<Self> {
+        match extension {
+            "java" => Some(Self::Java),
+            "js" => Some(Self::JavaScript),
+            "ts" => Some(Self::TypeScript),
+            "py" => Some(Self::Python),
+            "rs" => Some(Self::Rust),
+            _ => None,
+        }
+    }
+
+    /// Maps a path to a supported language by its extension. Does not touch the filesystem.
+    pub fn from_path(path: &Path) -> Option<Self> {
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .and_then(Self::from_extension)
+    }
+}
 
 /// Everything dependency resolution needs to know about one source file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -95,4 +128,24 @@ pub struct TypeUsage {
     /// The type as written, split into path segments: `["Transport"]`, or
     /// `["usb", "Transport"]` for a qualified Rust path.
     pub used_type: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extensions_match_the_original_registry() {
+        assert_eq!(Language::from_extension("java"), Some(Language::Java));
+        assert_eq!(Language::from_extension("js"), Some(Language::JavaScript));
+        assert_eq!(Language::from_extension("ts"), Some(Language::TypeScript));
+        assert_eq!(Language::from_extension("py"), Some(Language::Python));
+        assert_eq!(Language::from_extension("rs"), Some(Language::Rust));
+        assert_eq!(Language::from_extension("tsx"), None);
+        assert_eq!(
+            Language::from_path(Path::new("src/types.d.ts")),
+            Some(Language::TypeScript)
+        );
+        assert_eq!(Language::from_path(Path::new(".py")), None);
+    }
 }

@@ -174,7 +174,8 @@ fn choose<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::language::{Language, analyze_file};
+    use crate::analysis::Language;
+    use crate::language::analyze_file;
 
     const TREE: [&str; 9] = [
         "app.py",

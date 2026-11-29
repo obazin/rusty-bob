@@ -13,8 +13,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::cargo::CargoPackage;
 use super::{PathResolution, join, parent_directory};
-use crate::analysis::{FileAnalysis, ImportPath, TypeUsage};
-use crate::language::Language;
+use crate::analysis::{FileAnalysis, ImportPath, Language, TypeUsage};
 
 pub(super) struct RustResolver<'a> {
     /// Crate name → index of its library module tree.

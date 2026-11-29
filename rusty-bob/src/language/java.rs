@@ -85,8 +85,8 @@ fn import(declaration: Node, source_code: &[u8]) -> Option<Import> {
 
 #[cfg(test)]
 mod tests {
-    use crate::analysis::{FileAnalysis, ImportPath};
-    use crate::language::{Language, analyze_file};
+    use crate::analysis::{FileAnalysis, ImportPath, Language};
+    use crate::language::analyze_file;
 
     fn analyze(source_code: &str) -> FileAnalysis {
         analyze_file(Language::Java, source_code.as_bytes(), "src/a/A.java")
