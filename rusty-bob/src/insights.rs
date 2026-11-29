@@ -1,12 +1,15 @@
-//! Insights from combining the dependency graph with change history:
-//! hotspots (depended on and frequently changed) and hidden coupling
-//! (changed together without depending on each other).
+//! Insights from combining the dependency graph and function complexity with
+//! change history: hotspots (depended on and frequently changed), complexity
+//! hotspots (complex and frequently changed) and hidden coupling (changed
+//! together without depending on each other).
 
 use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
+use crate::analysis::FileAnalysis;
 use crate::commits::{FileChange, co_occurrence, keep_existing, without_large_commits};
+use crate::complexity_report::file_complexities;
 use crate::resolution::Resolution;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +33,8 @@ impl Default for InsightOptions {
 pub struct Insights {
     /// Most risky first.
     pub hotspots: Vec<Hotspot>,
+    /// Most risky first.
+    pub complexity_hotspots: Vec<ComplexityHotspot>,
     /// Most often changed together first.
     pub hidden_couplings: Vec<HiddenCoupling>,
     /// Commits touching at least one source file of the tree.
@@ -53,6 +58,23 @@ pub struct Hotspot {
     pub score: usize,
 }
 
+/// A file both complex and frequently changed: complicated code that keeps
+/// being modified is where defects and slowdowns concentrate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ComplexityHotspot {
+    pub path: String,
+    /// Commits that changed it.
+    pub changes: usize,
+    /// Sum over the file's functions.
+    pub cyclomatic_complexity: usize,
+    /// Sum over the file's functions.
+    pub cognitive_complexity: usize,
+    /// Of the file's most cyclomatically complex function.
+    pub maximum_cyclomatic_complexity: usize,
+    /// `changes × cyclomatic_complexity`.
+    pub score: usize,
+}
+
 /// Two files changed together repeatedly although neither depends on the
 /// other: knowledge they share is not visible in the code structure.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -66,18 +88,21 @@ pub struct HiddenCoupling {
     pub strength: f64,
 }
 
-/// Combines resolved dependencies with change history.
+/// Combines resolved dependencies and the analysed files with change history.
 ///
-/// `source_files` are the analysed files of the tree; changes to any other
-/// path (deleted or renamed files, assets, configuration) are ignored. Paths
-/// in `changes` must be relative to the same root as the dependencies.
+/// Only changes to analysed files count; changes to any other path (deleted
+/// or renamed files, assets, configuration) are ignored. Paths in `changes`
+/// must be relative to the same root as the analyses.
 pub fn insights(
     resolution: &Resolution,
-    source_files: &[String],
+    analyses: &[FileAnalysis],
     changes: &[FileChange],
     options: &InsightOptions,
 ) -> Insights {
-    let source_changes = keep_existing(changes, source_files.iter().map(String::as_str));
+    let source_changes = keep_existing(
+        changes,
+        analyses.iter().map(|analysis| analysis.path.as_str()),
+    );
     // Commit size is judged on everything the commit touched, not only source files.
     let small_commits: HashSet<String> =
         without_large_commits(changes, options.maximum_files_per_commit)
@@ -125,6 +150,27 @@ pub fn insights(
             .then_with(|| first.path.cmp(&second.path))
     });
 
+    let mut complexity_hotspots: Vec<ComplexityHotspot> = file_complexities(analyses)
+        .into_iter()
+        .filter_map(|file| {
+            let changes = change_counts.get(file.path.as_str()).copied().unwrap_or(0);
+            (changes > 0).then(|| ComplexityHotspot {
+                score: changes * file.cyclomatic_complexity,
+                changes,
+                cyclomatic_complexity: file.cyclomatic_complexity,
+                cognitive_complexity: file.cognitive_complexity,
+                maximum_cyclomatic_complexity: file.maximum_cyclomatic_complexity,
+                path: file.path,
+            })
+        })
+        .collect();
+    complexity_hotspots.sort_by(|first, second| {
+        second
+            .score
+            .cmp(&first.score)
+            .then_with(|| first.path.cmp(&second.path))
+    });
+
     let small_change_counts = count_changes(&small_source_changes);
     let mut hidden_couplings: Vec<HiddenCoupling> = co_occurrence(&small_source_changes)
         .into_iter()
@@ -153,6 +199,7 @@ pub fn insights(
 
     Insights {
         hotspots,
+        complexity_hotspots,
         hidden_couplings,
         commit_count: commits.len(),
         large_commit_count: commits
@@ -177,7 +224,9 @@ fn count_changes(changes: &[FileChange]) -> HashMap<&str, usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::Language;
     use crate::dependency::{Dependency, DependencyKind};
+    use crate::language::analyze_file;
 
     fn change(commit: &str, path: &str) -> FileChange {
         FileChange {
@@ -193,11 +242,17 @@ mod tests {
             .collect()
     }
 
-    fn source_files() -> Vec<String> {
-        ["core.rs", "a.rs", "b.rs", "app.rs"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect()
+    /// `core.rs` has complexity 2, `a.rs` 1, `b.rs` no function, `app.rs` 3.
+    fn analyses() -> Vec<FileAnalysis> {
+        [
+            ("core.rs", "fn core(ready: bool) { if ready {} }"),
+            ("a.rs", "fn a() {}"),
+            ("b.rs", "struct B;"),
+            ("app.rs", "fn main(x: bool, y: bool) { if x && y {} }"),
+        ]
+        .into_iter()
+        .map(|(path, source_code)| analyze_file(Language::Rust, source_code.as_bytes(), path))
+        .collect()
     }
 
     fn resolution() -> Resolution {
@@ -223,7 +278,7 @@ mod tests {
         ]);
         let insights = insights(
             &resolution(),
-            &source_files(),
+            &analyses(),
             &changes,
             &InsightOptions::default(),
         );
@@ -241,6 +296,23 @@ mod tests {
             .collect();
         // `core.rs`: 3 dependents × 2 changes; `a.rs`: 1 dependent × 3 changes. `app.rs` has no dependents.
         assert_eq!(hotspots, [("core.rs", 3, 2, 6), ("a.rs", 1, 3, 3)]);
+        let complexity_hotspots: Vec<(&str, usize, usize, usize)> = insights
+            .complexity_hotspots
+            .iter()
+            .map(|hotspot| {
+                (
+                    hotspot.path.as_str(),
+                    hotspot.changes,
+                    hotspot.cyclomatic_complexity,
+                    hotspot.score,
+                )
+            })
+            .collect();
+        // `core.rs`: 2 changes × 2; `a.rs`: 3 × 1; `app.rs`: 1 × 3. `b.rs` has no function.
+        assert_eq!(
+            complexity_hotspots,
+            [("core.rs", 2, 2, 4), ("a.rs", 3, 1, 3), ("app.rs", 1, 3, 3)]
+        );
         assert_eq!(insights.commit_count, 4);
     }
 
@@ -264,7 +336,7 @@ mod tests {
 
         let insights = insights(
             &resolution(),
-            &source_files(),
+            &analyses(),
             &changes,
             &InsightOptions::default(),
         );
@@ -283,12 +355,7 @@ mod tests {
 
     #[test]
     fn empty_history_gives_no_insights() {
-        let insights = insights(
-            &resolution(),
-            &source_files(),
-            &[],
-            &InsightOptions::default(),
-        );
+        let insights = insights(&resolution(), &analyses(), &[], &InsightOptions::default());
         assert!(insights.hotspots.is_empty() && insights.hidden_couplings.is_empty());
         assert_eq!(insights.commit_count, 0);
     }

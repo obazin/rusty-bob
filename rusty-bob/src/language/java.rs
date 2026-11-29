@@ -1,5 +1,8 @@
 use tree_sitter::Node;
 
+use super::complexity::{
+    Construct, Rules, field_text, has_child_of_kind, is_alternative_of_parent, logical_operator,
+};
 use super::{Visit, node_text, split_path, type_identifiers_below, visit_descendants};
 use crate::analysis::{FileAnalysis, Import, ImportPath, TypeUsage};
 use crate::dependency::DependencyKind;
@@ -81,6 +84,83 @@ fn import(declaration: Node, source_code: &[u8]) -> Option<Import> {
             ..ImportPath::absolute(split_path(&name, "."))
         }],
     })
+}
+
+/// Complexity rules: methods, constructors and lambdas; `if`, loops,
+/// `switch`, `catch`, ternaries, `&&`, `||`, labelled jumps.
+pub(super) const COMPLEXITY: Rules = Rules {
+    construct: complexity_construct,
+    function_name: |node, source_code| match node.kind() {
+        "method_declaration" | "constructor_declaration" | "compact_constructor_declaration" => {
+            field_text(node, "name", source_code)
+        }
+        _ => None,
+    },
+    container_name: |node, source_code| match node.kind() {
+        "class_declaration"
+        | "interface_declaration"
+        | "enum_declaration"
+        | "record_declaration"
+        | "method_declaration"
+        | "constructor_declaration"
+        | "compact_constructor_declaration" => field_text(node, "name", source_code),
+        _ => None,
+    },
+    anonymous_name: "<lambda>",
+    separator: ".",
+};
+
+fn complexity_construct(node: Node, source_code: &[u8]) -> Construct {
+    // Java has no else node: the else branch is the `alternative` of the `if`.
+    let is_else_branch = || {
+        is_alternative_of_parent(node)
+            && node
+                .parent()
+                .is_some_and(|parent| parent.kind() == "if_statement")
+    };
+    match node.kind() {
+        // Abstract and interface methods have no body to measure.
+        "method_declaration" | "constructor_declaration" | "compact_constructor_declaration"
+            if node.child_by_field_name("body").is_some() =>
+        {
+            Construct::Function
+        }
+        "lambda_expression" => Construct::Function,
+        "if_statement" if is_else_branch() => Construct::ElseIf,
+        "if_statement"
+        | "for_statement"
+        | "enhanced_for_statement"
+        | "while_statement"
+        | "do_statement"
+        | "catch_clause"
+        | "ternary_expression" => Construct::Structure { decisions: 1 },
+        // Statements and expressions: every non-default label is a decision.
+        "switch_expression" => Construct::Structure {
+            decisions: node.child_by_field_name("body").map_or(0, |body| {
+                let mut cursor = body.walk();
+                body.named_children(&mut cursor)
+                    .map(|group| {
+                        let mut cursor = group.walk();
+                        group
+                            .named_children(&mut cursor)
+                            .filter(|label| {
+                                label.kind() == "switch_label"
+                                    && !node_text(*label, source_code)
+                                        .trim_start()
+                                        .starts_with("default")
+                            })
+                            .count()
+                    })
+                    .sum()
+            }),
+        },
+        "binary_expression" => logical_operator(node, &["&&", "||"], source_code),
+        "break_statement" | "continue_statement" if has_child_of_kind(node, &["identifier"]) => {
+            Construct::LabelledJump
+        }
+        _ if is_else_branch() => Construct::Else,
+        _ => Construct::Ignore,
+    }
 }
 
 #[cfg(test)]

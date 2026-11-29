@@ -14,7 +14,7 @@ Enter the dev shell with `direnv allow` (or `nix develop`), then:
 ```sh
 cargo run --release -- analyses path/to/repository
 cargo run --release -- dependencies path/to/repository
-cargo run --release -- report path/to/repository
+cargo run --release -- report path/to/repository --top 20
 cargo run --release -- graph path/to/repository --seed 0
 cargo run --release -- insights path/to/repository --top 20
 git -C path/to/repository log --name-only --pretty=format:"commit %H" | cargo run --release -- commits - --top 20
@@ -27,10 +27,11 @@ git -C path/to/repository log --name-only --pretty=format:"commit %H" | cargo ru
 ## What it measures
 
 - **Dependencies**: imports and type usages found with tree-sitter in Java, JavaScript, TypeScript, Python and Rust files (`.java`, `.js`, `.ts`, `.py`, `.rs`), resolved to the files that define them. Imports of anything outside the tree are listed separately as external, by package; imports that look local but match no file are listed as unresolved.
-- **Report**: files ranked by how many distinct files they depend on and are depended on by, the minimum, maximum, average, quartiles and median of those counts, the tightly coupled groups (files caught in dependency cycles with each other, with what remains once dependencies between a module and its parent module are set aside), the external packages ranked by how many files import them, and the unresolved imports.
+- **Complexity**: for every function, method, closure and lambda, its length and its cyclomatic and cognitive complexity (see "How complexity is measured").
+- **Report**: files ranked by how many distinct files they depend on and are depended on by, the minimum, maximum, average, quartiles and median of those counts, the tightly coupled groups (files caught in dependency cycles with each other, with what remains once dependencies between a module and its parent module are set aside), the external packages ranked by how many files import them, the unresolved imports, and the complexity rankings: functions by cyclomatic and by cognitive complexity, files by total complexity, with statistics over all functions.
 - **Graph**: the file dependency graph as nodes and edges, each node flagged when it belongs to a strongly connected component, with positions from a seeded force-directed layout.
 - **Commits**: from `git log --name-only --pretty=format:"commit %H"`, how often each file changed, a commits × most-changed-files matrix, and the network of files changed together.
-- **Insights**: dependencies and history combined. Hotspots are files ranked by incoming dependencies × changes; hidden couplings are pairs of source files changed together in at least 3 commits without either depending on the other, with a strength (the share of the less changed file's commits they share). Only files that exist in the tree count, and commits touching more than 50 files (reformatting, renames) are left out of co-change counts.
+- **Insights**: dependencies and complexity combined with history. Hotspots are files ranked by incoming dependencies × changes; complexity hotspots are files ranked by changes × total cyclomatic complexity (complicated code that keeps changing); hidden couplings are pairs of source files changed together in at least 3 commits without either depending on the other, with a strength (the share of the less changed file's commits they share). Only files that exist in the tree count, and commits touching more than 50 files (reformatting, renames) are left out of co-change counts.
 
 ## Reading the results
 
@@ -42,6 +43,15 @@ Tried on seven unrelated projects (Rust, TypeScript and Python; 7 to 47 source f
 - **The value is in combining dependencies with change history**, which the `insights` command does:
   - **Hotspots**, files both heavily depended on and frequently changed (incoming dependencies × changes), pick out exactly the files to worry about: a query module with 7 dependents changed in 19 commits, an application module with 12 dependents changed in 31.
   - **Hidden coupling**, files that often change together without depending on each other, reveals real design issues: three sibling query modules changed together in 7 commits without importing each other, which suggests a missing shared abstraction.
+
+## How complexity is measured
+
+Each function, method, closure and lambda is measured on its own; nested ones do not add to the function containing them. Names are qualified by what encloses them (`Board::new`, `Parser.parse`, `outer.<lambda>`).
+
+- **Cyclomatic complexity** (McCabe) counts the paths through a function: 1, plus one for each `if` and `else if`, loop, `catch`/`except`, ternary, logical operator (`&&`, `||`, `??`, `and`, `or`) and comprehension filter, and one per `case` other than `default` or `case _` (a Rust `match` with n arms adds n − 1).
+- **Cognitive complexity** (SonarSource) measures how hard a function is to read: each `if`, loop, `switch`/`match`, `catch` and ternary adds 1 plus how deeply it is nested; each `else if`, `else` and labelled `break`/`continue` adds 1; each run of identical logical operators adds 1 (`a && b && c` is 1, `a && b || c` is 2).
+
+The two disagree usefully: a flat `match` with 40 arms has a high cyclomatic but a low cognitive complexity, deeply nested conditions the reverse. Code inside Rust macros is not seen, and generated or vendored files count like any other.
 
 ## How imports are resolved
 

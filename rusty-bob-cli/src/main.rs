@@ -127,9 +127,15 @@ enum Command {
     /// File-to-file dependencies of Java, JavaScript, TypeScript, Python and
     /// Rust files, with external and unresolved imports.
     Dependencies { directory: PathBuf },
-    /// Rank files by incoming/outgoing dependencies, with statistics, cycles
-    /// and external packages.
-    Report { directory: PathBuf },
+    /// Rank files by incoming/outgoing dependencies, with statistics, tightly
+    /// coupled groups and external packages, and rank functions and files by
+    /// cyclomatic and cognitive complexity.
+    Report {
+        directory: PathBuf,
+        /// Number of functions and files listed in each complexity ranking.
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+    },
     /// File dependency graph nodes and edges, with coupling flags and layout positions.
     Graph {
         directory: PathBuf,
@@ -156,15 +162,16 @@ enum Command {
         #[arg(long)]
         repository: Option<PathBuf>,
     },
-    /// Hotspots (depended on and frequently changed) and hidden coupling
-    /// (changed together without depending on each other), from the source
-    /// files of a directory and its git history.
+    /// Hotspots (depended on and frequently changed), complexity hotspots
+    /// (complex and frequently changed) and hidden coupling (changed together
+    /// without depending on each other), from the source files of a directory
+    /// and its git history.
     Insights {
         directory: PathBuf,
         /// A git log to use instead of running git in the directory; `-` for standard input.
         #[arg(long)]
         log: Option<PathBuf>,
-        /// Number of hotspots and hidden couplings listed.
+        /// Number of hotspots, complexity hotspots and hidden couplings listed.
         #[arg(long, default_value_t = 20)]
         top: usize,
         /// Pairs changed together in fewer commits are not reported.
@@ -187,8 +194,20 @@ fn main() -> Result<()> {
     match Arguments::parse().command {
         Command::Analyses { directory } => print_json(&scan_directory(&directory)?.analyses),
         Command::Dependencies { directory } => print_json(&resolve_directory(&directory)?),
-        Command::Report { directory } => {
-            print_json(&create_report(&resolve_directory(&directory)?))
+        Command::Report { directory, top } => {
+            let scanned = scan_directory(&directory)?;
+            let resolution = resolve_scanned(&directory, &scanned);
+            let mut report = create_report(&resolution, &scanned.analyses);
+            report
+                .complexity
+                .functions_by_cyclomatic_complexity
+                .truncate(top);
+            report
+                .complexity
+                .functions_by_cognitive_complexity
+                .truncate(top);
+            report.complexity.files_by_complexity.truncate(top);
+            print_json(&report)
         }
         Command::Graph { directory, seed } => print_json(&dependency_graph(
             &resolve_directory(&directory)?.dependencies,
@@ -228,22 +247,18 @@ fn main() -> Result<()> {
                 Some(log) => read_log(&log)?,
                 None => git_log(&directory)?,
             };
-            let source_files: Vec<String> = scanned
-                .analyses
-                .iter()
-                .map(|analysis| analysis.path.clone())
-                .collect();
             let options = InsightOptions {
                 minimum_co_changes,
                 maximum_files_per_commit,
             };
             let mut insights = insights(
                 &resolution,
-                &source_files,
+                &scanned.analyses,
                 &commits::parse_git_log(&log),
                 &options,
             );
             insights.hotspots.truncate(top);
+            insights.complexity_hotspots.truncate(top);
             insights.hidden_couplings.truncate(top);
             print_json(&insights)
         }

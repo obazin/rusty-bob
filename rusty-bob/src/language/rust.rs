@@ -1,5 +1,8 @@
 use tree_sitter::Node;
 
+use super::complexity::{
+    Construct, Rules, count_children, field_text, has_child_of_kind, logical_operator,
+};
 use super::{node_text, split_path, type_identifiers_below};
 use crate::analysis::{FileAnalysis, Import, ImportPath, TypeUsage};
 use crate::dependency::DependencyKind;
@@ -227,6 +230,57 @@ fn relative_to_file(segments: Vec<String>, inline_module: &[String]) -> Vec<Stri
             }
         }
         _ => segments,
+    }
+}
+
+/// Complexity rules: functions and closures; `if`/`if let`, loops, `match`, `&&`, `||`.
+pub(super) const COMPLEXITY: Rules = Rules {
+    construct: complexity_construct,
+    function_name: |node, source_code| {
+        (node.kind() == "function_item")
+            .then(|| field_text(node, "name", source_code))
+            .flatten()
+    },
+    container_name: |node, source_code| match node.kind() {
+        // `impl<'a> Parser<'a>` contributes `Parser`, without its generic parameters.
+        "impl_item" => field_text(node, "type", source_code)
+            .map(|text| text.split('<').next().unwrap_or_default().trim().to_owned()),
+        "trait_item" | "function_item" | "mod_item" => field_text(node, "name", source_code),
+        _ => None,
+    },
+    anonymous_name: "<closure>",
+    separator: "::",
+};
+
+fn complexity_construct(node: Node, source_code: &[u8]) -> Construct {
+    match node.kind() {
+        "function_item" | "closure_expression" => Construct::Function,
+        "if_expression"
+            if node
+                .parent()
+                .is_some_and(|parent| parent.kind() == "else_clause") =>
+        {
+            Construct::ElseIf
+        }
+        "if_expression" | "while_expression" | "for_expression" => {
+            Construct::Structure { decisions: 1 }
+        }
+        // `loop` has no condition: no decision, but it is a loop to read through.
+        "loop_expression" => Construct::Structure { decisions: 0 },
+        "else_clause" if has_child_of_kind(node, &["if_expression"]) => Construct::Ignore,
+        "else_clause" => Construct::Else,
+        // A `match` is exhaustive: n arms are n − 1 decisions.
+        "match_expression" => Construct::Structure {
+            decisions: node
+                .child_by_field_name("body")
+                .map_or(0, |body| count_children(body, "match_arm"))
+                .saturating_sub(1),
+        },
+        "binary_expression" => logical_operator(node, &["&&", "||"], source_code),
+        "break_expression" | "continue_expression" if has_child_of_kind(node, &["label"]) => {
+            Construct::LabelledJump
+        }
+        _ => Construct::Ignore,
     }
 }
 

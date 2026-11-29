@@ -1,16 +1,20 @@
-//! Coupling report between files: incoming/outgoing dependency counts, their
-//! statistics, tightly coupled groups, and what the tree depends on outside itself.
+//! Report on a source tree: incoming/outgoing dependency counts and their
+//! statistics, tightly coupled groups, what the tree depends on outside
+//! itself, and function complexity.
 
 use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
 use crate::algorithms::strongly_connected_components;
+use crate::analysis::FileAnalysis;
+use crate::complexity_report::{ComplexityReport, complexity_report};
 use crate::graph::Interner;
 use crate::resolution::{Resolution, UnresolvedImport};
+use crate::statistics::Statistics;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct DependenciesReport {
+pub struct Report {
     pub statistics: StatisticsGroup,
     pub outgoing_dependencies: Vec<DependencyScore>,
     pub incoming_dependencies: Vec<DependencyScore>,
@@ -22,6 +26,7 @@ pub struct DependenciesReport {
     pub external_packages: Vec<ExternalPackage>,
     /// Imports that look local but match no file: worth checking by hand.
     pub unresolved_imports: Vec<UnresolvedImport>,
+    pub complexity: ComplexityReport,
 }
 
 /// Files caught in dependency cycles with each other: none can be understood,
@@ -51,21 +56,9 @@ pub struct ExternalPackage {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StatisticsGroup {
     /// `None` when there are no dependencies at all.
-    pub incoming: Option<DependencyStatistics>,
+    pub incoming: Option<Statistics>,
     /// `None` when there are no dependencies at all.
-    pub outgoing: Option<DependencyStatistics>,
-}
-
-/// Summary of per-item dependency counts. Quartiles use linear interpolation,
-/// like pandas' default `quantile`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct DependencyStatistics {
-    pub minimum: usize,
-    pub maximum: usize,
-    pub average: f64,
-    pub first_quartile: f64,
-    pub median: f64,
-    pub third_quartile: f64,
+    pub outgoing: Option<Statistics>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -82,26 +75,32 @@ pub enum Direction {
     Outgoing,
 }
 
-/// Builds the report from resolved file-to-file dependencies.
+/// Builds the report from resolved file-to-file dependencies and the
+/// functions measured in each file.
 ///
 /// A file depending on another through several imports or type usages counts
 /// once: counts are numbers of distinct files.
-pub fn create_report(resolution: &Resolution) -> DependenciesReport {
+pub fn create_report(resolution: &Resolution, analyses: &[FileAnalysis]) -> Report {
     let edges = distinct_edges(resolution);
     let outgoing_dependencies =
         ranked_counts(edges.iter().map(|(source, _)| *source), Direction::Outgoing);
     let incoming_dependencies =
         ranked_counts(edges.iter().map(|(_, target)| *target), Direction::Incoming);
-    DependenciesReport {
+    Report {
         statistics: StatisticsGroup {
-            incoming: DependencyStatistics::from_scores(&incoming_dependencies),
-            outgoing: DependencyStatistics::from_scores(&outgoing_dependencies),
+            incoming: Statistics::from_values(
+                incoming_dependencies.iter().map(|score| score.count),
+            ),
+            outgoing: Statistics::from_values(
+                outgoing_dependencies.iter().map(|score| score.count),
+            ),
         },
         outgoing_dependencies,
         incoming_dependencies,
         tightly_coupled_groups: tightly_coupled_groups(&edges),
         external_packages: external_packages(resolution),
         unresolved_imports: resolution.unresolved_imports.clone(),
+        complexity: complexity_report(analyses),
     }
 }
 
@@ -165,31 +164,6 @@ fn ranked_counts<'a>(
             .then_with(|| first.item.cmp(&second.item))
     });
     scores
-}
-
-impl DependencyStatistics {
-    fn from_scores(scores: &[DependencyScore]) -> Option<Self> {
-        let mut counts: Vec<usize> = scores.iter().map(|score| score.count).collect();
-        counts.sort_unstable();
-        let (&minimum, &maximum) = (counts.first()?, counts.last()?);
-        Some(Self {
-            minimum,
-            maximum,
-            average: counts.iter().sum::<usize>() as f64 / counts.len() as f64,
-            first_quartile: quantile(&counts, 0.25),
-            median: quantile(&counts, 0.5),
-            third_quartile: quantile(&counts, 0.75),
-        })
-    }
-}
-
-/// Linear interpolation between closest ranks; `sorted` must be non-empty and ascending.
-fn quantile(sorted: &[usize], fraction: f64) -> f64 {
-    let position = (sorted.len() - 1) as f64 * fraction;
-    let lower = position.floor() as usize;
-    let upper = position.ceil() as usize;
-    let weight = position - lower as f64;
-    sorted[lower] as f64 + (sorted[upper] as f64 - sorted[lower] as f64) * weight
 }
 
 fn tightly_coupled_groups(edges: &[(&str, &str)]) -> Vec<CoupledGroup> {
@@ -299,13 +273,10 @@ mod tests {
     #[test]
     fn statistics_match_the_original_pandas_output() {
         // Values captured by running the Python `create_recap` on the same edges.
-        let report = create_report(&dependencies(&[
-            ("a", "b"),
-            ("b", "a"),
-            ("a", "c"),
-            ("c", "c"),
-            ("d", "b"),
-        ]));
+        let report = create_report(
+            &dependencies(&[("a", "b"), ("b", "a"), ("a", "c"), ("c", "c"), ("d", "b")]),
+            &[],
+        );
         let incoming = report.statistics.incoming.expect("non-empty input");
         assert_eq!((incoming.minimum, incoming.maximum), (1, 2));
         assert!((incoming.average - 5.0 / 3.0).abs() < 1e-12);
@@ -342,13 +313,10 @@ mod tests {
 
     #[test]
     fn scores_are_ranked_by_count_then_name() {
-        let report = create_report(&dependencies(&[
-            ("a", "b"),
-            ("b", "a"),
-            ("a", "c"),
-            ("c", "c"),
-            ("d", "b"),
-        ]));
+        let report = create_report(
+            &dependencies(&[("a", "b"), ("b", "a"), ("a", "c"), ("c", "c"), ("d", "b")]),
+            &[],
+        );
         let outgoing: Vec<(&str, usize)> = report
             .outgoing_dependencies
             .iter()
@@ -371,7 +339,7 @@ mod tests {
 
     #[test]
     fn empty_input_does_not_panic() {
-        let report = create_report(&Resolution::default());
+        let report = create_report(&Resolution::default(), &[]);
         assert_eq!(report.statistics.incoming, None);
         assert_eq!(report.statistics.outgoing, None);
         assert!(report.outgoing_dependencies.is_empty());
@@ -386,7 +354,7 @@ mod tests {
         resolution
             .dependencies
             .push(Dependency::new("a", "b", DependencyKind::TypeUsage));
-        let report = create_report(&resolution);
+        let report = create_report(&resolution, &[]);
         assert_eq!(report.outgoing_dependencies[0].count, 2);
         assert_eq!(report.incoming_dependencies[0].count, 1);
     }
@@ -409,7 +377,7 @@ mod tests {
             ],
             ..Resolution::default()
         };
-        let packages: Vec<(String, usize, usize)> = create_report(&resolution)
+        let packages: Vec<(String, usize, usize)> = create_report(&resolution, &[])
             .external_packages
             .into_iter()
             .map(|package| (package.name, package.file_count, package.import_count))
@@ -426,21 +394,24 @@ mod tests {
 
     #[test]
     fn groups_separate_module_hierarchy_from_real_cycles() {
-        let report = create_report(&dependencies(&[
-            // A crate root and its submodules use each other: hierarchy only.
-            ("src/lib.rs", "src/board.rs"),
-            ("src/board.rs", "src/lib.rs"),
-            ("src/lib.rs", "src/protocol.rs"),
-            ("src/protocol.rs", "src/lib.rs"),
-            // Two sibling submodules depend on each other: a real cycle.
-            ("src/net/client.rs", "src/net/server.rs"),
-            ("src/net/server.rs", "src/net/client.rs"),
-            ("src/net/mod.rs", "src/net/client.rs"),
-            ("src/net/client.rs", "src/net/mod.rs"),
-            // Python package and its module.
-            ("pkg/__init__.py", "pkg/model.py"),
-            ("pkg/model.py", "pkg/__init__.py"),
-        ]));
+        let report = create_report(
+            &dependencies(&[
+                // A crate root and its submodules use each other: hierarchy only.
+                ("src/lib.rs", "src/board.rs"),
+                ("src/board.rs", "src/lib.rs"),
+                ("src/lib.rs", "src/protocol.rs"),
+                ("src/protocol.rs", "src/lib.rs"),
+                // Two sibling submodules depend on each other: a real cycle.
+                ("src/net/client.rs", "src/net/server.rs"),
+                ("src/net/server.rs", "src/net/client.rs"),
+                ("src/net/mod.rs", "src/net/client.rs"),
+                ("src/net/client.rs", "src/net/mod.rs"),
+                // Python package and its module.
+                ("pkg/__init__.py", "pkg/model.py"),
+                ("pkg/model.py", "pkg/__init__.py"),
+            ]),
+            &[],
+        );
         // (files, dependency count, groups without the module hierarchy).
         type GroupSummary<'a> = (Vec<&'a str>, usize, Vec<Vec<&'a str>>);
         let groups: Vec<GroupSummary> = report

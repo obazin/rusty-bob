@@ -53,6 +53,25 @@ pub struct FileAnalysis {
     /// when the file has a default export.
     pub declarations: Vec<String>,
     pub type_usages: Vec<TypeUsage>,
+    /// Every function, method, closure and lambda, in document order.
+    pub functions: Vec<FunctionMetrics>,
+}
+
+/// Size and complexity of one function. Nested functions and closures are
+/// measured on their own and do not add to the function containing them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FunctionMetrics {
+    /// Qualified by the enclosing types, modules and functions:
+    /// `Board::new`, `Parser.parse`, `outer.<lambda>`.
+    pub name: String,
+    /// First line, counting from 1.
+    pub line: usize,
+    /// Number of lines, signature included.
+    pub length: usize,
+    /// McCabe: 1 + the number of decision points.
+    pub cyclomatic_complexity: usize,
+    /// SonarSource: control flow breaks, weighted by how deeply they are nested.
+    pub cognitive_complexity: usize,
 }
 
 /// One import statement as written, with the module paths it names.

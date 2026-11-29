@@ -1,5 +1,6 @@
 //! Source code analysis, one tree-sitter grammar per language.
 
+mod complexity;
 mod java;
 mod javascript;
 mod python;
@@ -20,8 +21,8 @@ fn grammar(language: Language) -> tree_sitter::Language {
     }
 }
 
-/// Parses `source_code` and records its imports, declared types and type
-/// usages, in document order.
+/// Parses `source_code` and records its imports, declarations, type usages
+/// and the size and complexity of each function, in document order.
 ///
 /// `path` should be relative to the analysed root with `/` separators, since
 /// [`crate::resolve_dependencies`] resolves relative imports against it.
@@ -35,6 +36,7 @@ pub fn analyze_file(language: Language, source_code: &[u8], path: &str) -> FileA
         imports: Vec::new(),
         declarations: Vec::new(),
         type_usages: Vec::new(),
+        functions: Vec::new(),
     };
     let mut parser = Parser::new();
     parser
@@ -52,6 +54,13 @@ pub fn analyze_file(language: Language, source_code: &[u8], path: &str) -> FileA
         Language::Python => python::analyze(root, source_code, &mut analysis),
         Language::Rust => rust::analyze(root, source_code, &mut analysis),
     }
+    let complexity_rules = match language {
+        Language::Java => &java::COMPLEXITY,
+        Language::JavaScript | Language::TypeScript => &javascript::COMPLEXITY,
+        Language::Python => &python::COMPLEXITY,
+        Language::Rust => &rust::COMPLEXITY,
+    };
+    analysis.functions = complexity::measure_functions(root, source_code, complexity_rules);
     analysis
 }
 

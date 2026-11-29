@@ -1,5 +1,6 @@
 use tree_sitter::Node;
 
+use super::complexity::{Construct, Rules, field_text, logical_operator};
 use super::{Visit, node_text, split_path, visit_descendants};
 use crate::analysis::{FileAnalysis, Import, ImportPath};
 use crate::dependency::DependencyKind;
@@ -145,6 +146,60 @@ fn from_import(statement: Node, source_code: &[u8]) -> Option<Import> {
         kind: DependencyKind::FromImport,
         paths,
     })
+}
+
+/// Complexity rules: functions and lambdas; `if`/`elif`, loops, `except`,
+/// conditional expressions, comprehension filters, `match`, `and`, `or`.
+pub(super) const COMPLEXITY: Rules = Rules {
+    construct: complexity_construct,
+    function_name: |node, source_code| {
+        (node.kind() == "function_definition")
+            .then(|| field_text(node, "name", source_code))
+            .flatten()
+    },
+    container_name: |node, source_code| match node.kind() {
+        "class_definition" | "function_definition" => field_text(node, "name", source_code),
+        _ => None,
+    },
+    anonymous_name: "<lambda>",
+    separator: ".",
+};
+
+fn complexity_construct(node: Node, source_code: &[u8]) -> Construct {
+    match node.kind() {
+        "function_definition" | "lambda" => Construct::Function,
+        "if_statement"
+        | "for_statement"
+        | "while_statement"
+        | "except_clause"
+        | "conditional_expression"
+        | "if_clause" => Construct::Structure { decisions: 1 },
+        "elif_clause" => Construct::ElseIf,
+        // Also the `else` of loops and `try`.
+        "else_clause" => Construct::Else,
+        "boolean_operator" => logical_operator(node, &["and", "or"], source_code),
+        // Every `case` but the catch-all `case _:` is a decision.
+        "match_statement" => Construct::Structure {
+            decisions: node.child_by_field_name("body").map_or(0, |body| {
+                let mut cursor = body.walk();
+                body.named_children(&mut cursor)
+                    .filter(|clause| {
+                        clause.kind() == "case_clause" && !is_catch_all(*clause, source_code)
+                    })
+                    .count()
+            }),
+        },
+        _ => Construct::Ignore,
+    }
+}
+
+/// `case _:` without a guard.
+fn is_catch_all(clause: Node, source_code: &[u8]) -> bool {
+    let mut cursor = clause.walk();
+    clause.child_by_field_name("guard").is_none()
+        && clause.named_children(&mut cursor).any(|child| {
+            child.kind() == "case_pattern" && node_text(child, source_code).trim() == "_"
+        })
 }
 
 #[cfg(test)]

@@ -2,6 +2,9 @@
 
 use tree_sitter::Node;
 
+use super::complexity::{
+    Construct, Rules, count_children, field_text, has_child_of_kind, logical_operator,
+};
 use super::{Visit, node_text, visit_descendants};
 use crate::analysis::{FileAnalysis, Import, ImportPath};
 use crate::dependency::DependencyKind;
@@ -296,6 +299,76 @@ fn required_module<'tree>(call: Node<'tree>, source_code: &[u8]) -> Option<Node<
         .named_children(&mut cursor)
         .find(|argument| argument.kind() != "comment")?;
     (first_argument.kind() == "string").then_some(first_argument)
+}
+
+/// Complexity rules: functions, methods and arrow functions; `if`, loops,
+/// `switch`, `catch`, ternaries, `&&`, `||`, `??`, labelled jumps.
+pub(super) const COMPLEXITY: Rules = Rules {
+    construct: complexity_construct,
+    function_name,
+    container_name: |node, source_code| match node.kind() {
+        "class_declaration" | "class" | "abstract_class_declaration" => {
+            field_text(node, "name", source_code)
+        }
+        _ if complexity_construct(node, source_code) == Construct::Function => {
+            function_name(node, source_code)
+        }
+        _ => None,
+    },
+    anonymous_name: "<anonymous>",
+    separator: ".",
+};
+
+fn complexity_construct(node: Node, source_code: &[u8]) -> Construct {
+    match node.kind() {
+        "function_declaration"
+        | "generator_function_declaration"
+        | "function_expression"
+        | "generator_function"
+        | "arrow_function"
+        | "method_definition" => Construct::Function,
+        "if_statement"
+            if node
+                .parent()
+                .is_some_and(|parent| parent.kind() == "else_clause") =>
+        {
+            Construct::ElseIf
+        }
+        "if_statement" | "for_statement" | "for_in_statement" | "while_statement"
+        | "do_statement" | "catch_clause" | "ternary_expression" => {
+            Construct::Structure { decisions: 1 }
+        }
+        "else_clause" if has_child_of_kind(node, &["if_statement"]) => Construct::Ignore,
+        "else_clause" => Construct::Else,
+        // Every `case` is a decision; `default` is the remaining path.
+        "switch_statement" => Construct::Structure {
+            decisions: node
+                .child_by_field_name("body")
+                .map_or(0, |body| count_children(body, "switch_case")),
+        },
+        "binary_expression" => logical_operator(node, &["&&", "||", "??"], source_code),
+        "break_statement" | "continue_statement" if node.child_by_field_name("label").is_some() => {
+            Construct::LabelledJump
+        }
+        _ => Construct::Ignore,
+    }
+}
+
+/// A function's own name, or for an anonymous one, the variable, property
+/// or class field it is assigned to.
+fn function_name(node: Node, source_code: &[u8]) -> Option<String> {
+    if let Some(name) = field_text(node, "name", source_code) {
+        return Some(name);
+    }
+    let parent = node.parent()?;
+    match parent.kind() {
+        "variable_declarator" => field_text(parent, "name", source_code),
+        "pair" => field_text(parent, "key", source_code),
+        "assignment_expression" => field_text(parent, "left", source_code),
+        "field_definition" => field_text(parent, "property", source_code),
+        "public_field_definition" => field_text(parent, "name", source_code),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
