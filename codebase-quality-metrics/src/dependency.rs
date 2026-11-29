@@ -39,6 +39,8 @@ pub enum DependencyKind {
     Use,
     /// JavaScript/TypeScript `export … from './a'`, Rust `pub use a::b;`.
     ReExport,
+    /// Rust `mod a;`: a module declaring its child module's file.
+    ModuleDeclaration,
     /// A type mentioned inside a Java type declaration or a Rust struct/enum,
     /// resolved to the file declaring that type.
     TypeUsage,

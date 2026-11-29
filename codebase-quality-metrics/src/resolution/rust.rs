@@ -337,6 +337,8 @@ mod tests {
         assert_eq!(
             resolved_imports(&analyses, 5),
             [
+                // `mod shell;`
+                files("cli/src/shell.rs"),
                 files("core-lib/src/session/mod.rs"),
                 files("cli/src/shell.rs"),
                 PathResolution::External("std".to_owned()),

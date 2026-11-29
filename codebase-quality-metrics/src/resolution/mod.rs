@@ -312,6 +312,9 @@ mod tests {
         assert_eq!(
             dependencies,
             [
+                // `mod ptp;`, `mod usb;`, then the two `pub use`.
+                edge("core/src/lib.rs", "core/src/ptp.rs", &[]),
+                edge("core/src/lib.rs", "core/src/usb.rs", &[]),
                 edge("core/src/lib.rs", "core/src/ptp.rs", &[]),
                 edge("core/src/lib.rs", "core/src/usb.rs", &[]),
                 edge("cli/src/main.rs", "core/src/ptp.rs", &["core/src/lib.rs"]),

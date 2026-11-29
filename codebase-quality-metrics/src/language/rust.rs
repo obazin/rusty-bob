@@ -43,14 +43,26 @@ pub(super) fn analyze(root: Node, source_code: &[u8], analysis: &mut FileAnalysi
                 }
             }
             "mod_item" => {
-                if let (Some(name), Some(body)) = (
-                    node.child_by_field_name("name"),
-                    node.child_by_field_name("body"),
-                ) {
-                    let mut path = inline_modules[module].clone();
-                    path.push(node_text(name, source_code));
-                    inline_modules.push(path);
-                    push_children_reversed(body, inline_modules.len() - 1, &mut pending);
+                let Some(name) = node.child_by_field_name("name") else {
+                    continue;
+                };
+                let name = node_text(name, source_code);
+                match node.child_by_field_name("body") {
+                    Some(body) => {
+                        let mut path = inline_modules[module].clone();
+                        path.push(name);
+                        inline_modules.push(path);
+                        push_children_reversed(body, inline_modules.len() - 1, &mut pending);
+                    }
+                    // `mod a;` declares the child module file `a.rs` or `a/mod.rs`.
+                    None => analysis.imports.push(Import {
+                        paths: vec![ImportPath::absolute(relative_to_file(
+                            vec!["self".to_owned(), name.clone()],
+                            &inline_modules[module],
+                        ))],
+                        text: name,
+                        kind: DependencyKind::ModuleDeclaration,
+                    }),
                 }
             }
             "struct_item" | "enum_item" => {
@@ -242,6 +254,27 @@ mod tests {
 
     fn usage(declaring_type: &str, used_type: &str) -> (String, String) {
         (declaring_type.to_owned(), used_type.to_owned())
+    }
+
+    #[test]
+    fn module_declarations_name_child_modules() {
+        let analysis = analyze("mod a;\npub mod b;\nmod inline { mod c; }\nmod d { }");
+        let declarations: Vec<(String, DependencyKind)> = analysis
+            .imports
+            .iter()
+            .map(|import| (import.paths[0].segments.join("::"), import.kind))
+            .collect();
+        assert_eq!(
+            declarations,
+            [
+                ("self::a".to_owned(), DependencyKind::ModuleDeclaration),
+                ("self::b".to_owned(), DependencyKind::ModuleDeclaration),
+                (
+                    "self::inline::c".to_owned(),
+                    DependencyKind::ModuleDeclaration
+                ),
+            ]
+        );
     }
 
     #[test]
