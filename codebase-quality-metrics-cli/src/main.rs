@@ -21,10 +21,99 @@ use codebase_quality_metrics::{
 use ignore::WalkBuilder;
 use serde::Serialize;
 
+/// The repository README, whose `cli-help` section `--help` prints.
+const README: &str = include_str!("../../README.md");
+const HELP_START_MARKER: &str = "<!-- cli-help:start";
+const HELP_END_MARKER: &str = "<!-- cli-help:end";
+
+/// Width the README section is wrapped to: narrow enough for any terminal,
+/// so clap never re-wraps it and loses the indentation of list items.
+const HELP_WIDTH: usize = 80;
+
+enum HelpLine {
+    Heading(String),
+    Text(String),
+}
+
+/// The README section between the `cli-help` markers as plain text:
+/// `## Heading` becomes a heading, Markdown emphasis and code marks go, and
+/// paragraphs and list items are wrapped with list continuations indented.
+fn readme_help_lines() -> Vec<HelpLine> {
+    let section = README
+        .split_once(HELP_START_MARKER)
+        .and_then(|(_, rest)| rest.split_once("-->"))
+        .map(|(_, rest)| rest)
+        .and_then(|rest| rest.split_once(HELP_END_MARKER))
+        .map(|(section, _)| section)
+        .unwrap_or_default();
+    let mut lines: Vec<HelpLine> = Vec::new();
+    for line in section.trim().lines() {
+        let line = line.replace("**", "").replace('`', "");
+        if let Some(heading) = line.strip_prefix("## ") {
+            lines.push(HelpLine::Heading(format!("{heading}:")));
+            continue;
+        }
+        if line.trim().is_empty() {
+            if !matches!(lines.last(), Some(HelpLine::Text(previous)) if previous.is_empty()) {
+                lines.push(HelpLine::Text(String::new()));
+            }
+            continue;
+        }
+        let indentation = line.len() - line.trim_start().len();
+        let continuation = if line.trim_start().starts_with("- ") {
+            indentation + 2
+        } else {
+            indentation
+        };
+        lines.extend(wrap(&line, continuation).into_iter().map(HelpLine::Text));
+    }
+    lines
+}
+
+/// Greedy word wrap to [`HELP_WIDTH`], continuation lines indented by `continuation`.
+fn wrap(line: &str, continuation: usize) -> Vec<String> {
+    let indentation = line.len() - line.trim_start().len();
+    let mut wrapped = Vec::new();
+    let mut current = line[..indentation].to_owned();
+    let mut current_width = indentation;
+    let mut empty = true;
+    for word in line.split_whitespace() {
+        let word_width = word.chars().count();
+        if !empty && current_width + 1 + word_width > HELP_WIDTH {
+            wrapped.push(std::mem::replace(&mut current, " ".repeat(continuation)));
+            current_width = continuation;
+            empty = true;
+        }
+        if !empty {
+            current.push(' ');
+            current_width += 1;
+        }
+        current.push_str(word);
+        current_width += word_width;
+        empty = false;
+    }
+    wrapped.push(current);
+    wrapped
+}
+
+/// [`readme_help_lines`] with headings styled like clap's own (`Commands:`).
+fn readme_help() -> String {
+    let header = clap::builder::Styles::styled().get_header().to_owned();
+    readme_help_lines()
+        .into_iter()
+        .map(|line| match line {
+            HelpLine::Heading(heading) => format!("{header}{heading}{header:#}"),
+            HelpLine::Text(text) => text,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[derive(Parser)]
 #[command(
     version,
-    about = "Coupling and change-history metrics for a codebase, printed as JSON"
+    about = "Coupling and change-history metrics for a codebase, printed as JSON",
+    after_long_help = readme_help()
 )]
 struct Arguments {
     #[command(subcommand)]
@@ -413,4 +502,52 @@ fn print_json(value: &impl Serialize) -> Result<()> {
     serde_json::to_writer_pretty(&mut output, value).context("writing JSON")?;
     writeln!(output).context("writing JSON")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    fn plain_help() -> String {
+        readme_help_lines()
+            .into_iter()
+            .map(|line| match line {
+                HelpLine::Heading(text) | HelpLine::Text(text) => text,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn help_shows_the_readme_section_as_plain_text() {
+        let help = plain_help();
+        assert!(help.starts_with("What it measures:"));
+        assert!(help.contains("\nReading the results:\n"));
+        assert!(help.contains("\nHow imports are resolved:\n"));
+        assert!(!help.contains("**") && !help.contains('`') && !help.contains("<!--"));
+        assert!(!help.contains("\n\n\n"));
+        assert!(help.lines().all(|line| line.chars().count() <= HELP_WIDTH));
+    }
+
+    #[test]
+    fn list_continuations_are_indented() {
+        assert_eq!(
+            wrap(&format!("  - {}", "word ".repeat(30)), 4),
+            [
+                format!("  - {}", ["word"; 15].join(" ")),
+                format!("    {}", ["word"; 15].join(" ")),
+            ]
+        );
+    }
+
+    #[test]
+    fn long_help_includes_it_and_short_help_does_not() {
+        Arguments::command().debug_assert();
+        let long_help = Arguments::command().render_long_help().to_string();
+        assert!(long_help.contains("Reading the results:"));
+        let short_help = Arguments::command().render_help().to_string();
+        assert!(!short_help.contains("Reading the results:"));
+    }
 }

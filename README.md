@@ -7,6 +7,23 @@ Coupling and change-history metrics for a codebase, as pure Rust functions. This
 - `codebase-quality-metrics`: the library. Nothing in it touches the filesystem, the network or a clock: it takes source code as bytes and git history as text, and returns data that implements `serde::Serialize`.
 - `codebase-quality-metrics-cli`: the `codebase-quality-metrics` binary. It walks a directory (respecting `.gitignore`, skipping hidden paths) or reads a git log, calls the library and prints JSON.
 
+## Usage
+
+Enter the dev shell with `direnv allow` (or `nix develop`), then:
+
+```sh
+cargo run --release -- analyses path/to/repository
+cargo run --release -- dependencies path/to/repository
+cargo run --release -- report path/to/repository
+cargo run --release -- graph path/to/repository --seed 0
+cargo run --release -- insights path/to/repository --top 20
+git -C path/to/repository log --name-only --pretty=format:"commit %H" | cargo run --release -- commits - --top 20
+```
+
+`commits` leaves out assets, lock files and configuration by default; pass `--keep-all-files` to keep them, and `--repository path/to/repository` to drop files that no longer exist there (deleted, or renamed away). `insights` runs `git log` in the directory itself; pass `--log` to use a log produced elsewhere. `analyses` prints what each file imports and declares before resolution, which helps explain an unexpected external or unresolved import. `codebase-quality-metrics --help` prints the sections below, from "What it measures" on; `-h` gives the short summary.
+
+<!-- cli-help:start: from here to cli-help:end, shown by `codebase-quality-metrics --help` -->
+
 ## What it measures
 
 - **Dependencies**: imports and type usages found with tree-sitter in Java, JavaScript, TypeScript, Python and Rust files (`.java`, `.js`, `.ts`, `.py`, `.rs`), resolved to the files that define them. Imports of anything outside the tree are listed separately as external, by package; imports that look local but match no file are listed as unresolved.
@@ -26,21 +43,6 @@ Tried on seven unrelated projects (Rust, TypeScript and Python; 7 to 47 source f
   - **Hotspots**, files both heavily depended on and frequently changed (incoming dependencies × changes), pick out exactly the files to worry about: a query module with 7 dependents changed in 19 commits, an application module with 12 dependents changed in 31.
   - **Hidden coupling**, files that often change together without depending on each other, reveals real design issues: three sibling query modules changed together in 7 commits without importing each other, which suggests a missing shared abstraction.
 
-## Usage
-
-Enter the dev shell with `direnv allow` (or `nix develop`), then:
-
-```sh
-cargo run --release -- analyses path/to/repository
-cargo run --release -- dependencies path/to/repository
-cargo run --release -- report path/to/repository
-cargo run --release -- graph path/to/repository --seed 0
-cargo run --release -- insights path/to/repository --top 20
-git -C path/to/repository log --name-only --pretty=format:"commit %H" | cargo run --release -- commits - --top 20
-```
-
-`commits` leaves out assets, lock files and configuration by default; pass `--keep-all-files` to keep them, and `--repository path/to/repository` to drop files that no longer exist there (deleted, or renamed away). `insights` runs `git log` in the directory itself; pass `--log` to use a log produced elsewhere. `analyses` prints what each file imports and declares before resolution, which helps explain an unexpected external or unresolved import.
-
 ## How imports are resolved
 
 Resolution works from file paths and declarations, plus the path aliases of `tsconfig.json`/`jsconfig.json` files and the crate names of `Cargo.toml` files; no other build configuration (`sys.path`, Maven or Gradle source sets) is read.
@@ -53,3 +55,5 @@ Resolution works from file paths and declarations, plus the path aliases of `tsc
 **Re-exports** are followed to the file that defines the imported name: JavaScript/TypeScript barrels (`export { A } from './a'`, `export * from './b'`), Rust `pub use` (including globs), and Python names imported into a module and imported again from it, typically a package's `__init__.py`. Such a dependency targets the defining file and lists the re-exporting files it went through in `via`; an import of a name the barrel declares itself, or of a whole module (`import * as ns`), stays on the barrel. Re-export statements are dependencies of their own (`re_export`), followed the same way.
 
 Known limits: aliases defined only in bundler configuration (Vite `resolve.alias`, webpack, SvelteKit `kit.alias`) and `extends` of package presets (`@tsconfig/svelte`) are not read, so such aliases show up as external packages; `.svelte`, `.vue`, `.jsx`, `.tsx` and `.mjs` files are resolved as targets but not analysed. A JavaScript name imported and then exported separately (`import { A } from './a'; export { A }`) is not followed.
+
+<!-- cli-help:end -->
