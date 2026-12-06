@@ -212,6 +212,7 @@ fn declared_names(statement: Node, source_code: &[u8], declarations: &mut Vec<St
         }
         "function_declaration"
         | "generator_function_declaration"
+        | "function_signature"
         | "class_declaration"
         | "abstract_class_declaration"
         | "interface_declaration"
@@ -219,6 +220,28 @@ fn declared_names(statement: Node, source_code: &[u8], declarations: &mut Vec<St
         | "enum_declaration" => {
             if let Some(name) = statement.child_by_field_name("name") {
                 declarations.push(node_text(name, source_code));
+            }
+        }
+        // `namespace A.B { … }` declares `A`; `declare module 'x'` augments
+        // another module and declares nothing here.
+        "internal_module" | "module" => {
+            let name = statement
+                .child_by_field_name("name")
+                .and_then(|name| match name.kind() {
+                    "identifier" => Some(name),
+                    "nested_identifier" => leftmost_identifier(name),
+                    _ => None,
+                });
+            if let Some(name) = name {
+                declarations.push(node_text(name, source_code));
+            }
+        }
+        // A bare `namespace A { … }` parses as an expression statement;
+        // `declare …` wraps any declaration.
+        "expression_statement" | "ambient_declaration" => {
+            let mut cursor = statement.walk();
+            for child in statement.named_children(&mut cursor) {
+                declared_names(child, source_code, declarations);
             }
         }
         "lexical_declaration" | "variable_declaration" => {
@@ -237,6 +260,15 @@ fn declared_names(statement: Node, source_code: &[u8], declarations: &mut Vec<St
         }
         _ => {}
     }
+}
+
+/// `A` in `A.B.C`, which nests as a `member_expression` inside a `nested_identifier`.
+fn leftmost_identifier(nested: Node) -> Option<Node> {
+    let mut node = nested;
+    while matches!(node.kind(), "nested_identifier" | "member_expression") {
+        node = node.child_by_field_name("object")?;
+    }
+    (node.kind() == "identifier").then_some(node)
 }
 
 fn unquote(text: &str) -> &str {
@@ -749,6 +781,32 @@ mod tests {
         assert_eq!(
             analysis.declarations,
             ["f", "h", "k", "default", "local", "renamed", "I"]
+        );
+    }
+
+    #[test]
+    fn namespaces_and_ambient_declarations_are_declared() {
+        let source_code = "namespace A { }\nexport namespace B { }\ndeclare namespace C { }\nexport declare namespace D.E.F { }\nmodule G { }\ndeclare module 'augmented' { }\ndeclare global { }\ndeclare function h(): void;\nexport declare const i: number;\nexport declare class J { }\nfunction overloaded(a: string): void;\nfunction overloaded(a: unknown) {}\nnamespace A { }";
+        let analysis = analyze_file(
+            Language::TypeScript,
+            source_code.as_bytes(),
+            "src/types.d.ts",
+        );
+        assert_eq!(
+            analysis.declarations,
+            [
+                "A",
+                "B",
+                "C",
+                "D",
+                "G",
+                "h",
+                "i",
+                "J",
+                "overloaded",
+                "overloaded",
+                "A"
+            ]
         );
     }
 

@@ -1,9 +1,9 @@
 //! Resolution of imports and type usages to the files that define them.
 //!
 //! Every rule here is a heuristic over file paths and declarations, plus the
-//! JavaScript/TypeScript path aliases the caller passes in [`ResolutionOptions`].
-//! No other build configuration (`Cargo.toml`, `sys.path`, Maven source sets)
-//! is read. What cannot be matched to a file in the analysed tree is reported
+//! build configuration the caller passes in [`ResolutionOptions`]:
+//! JavaScript/TypeScript path aliases and packages, and Cargo packages. No
+//! other build configuration (`sys.path`, Maven source sets) is read. What cannot be matched to a file in the analysed tree is reported
 //! as external (a package outside it) or unresolved (it looks local but no
 //! file matches), never guessed.
 
@@ -11,6 +11,7 @@ mod aliases;
 mod cargo;
 mod java;
 mod javascript;
+mod node_package;
 mod python;
 mod re_exports;
 mod rust;
@@ -27,6 +28,7 @@ pub use aliases::{
     path_aliases,
 };
 pub use cargo::{CargoManifestError, CargoPackage, parse_cargo_manifest};
+pub use node_package::{NodePackage, PackageJsonError, parse_package_json};
 
 /// Configuration that file layout alone cannot reveal.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -35,6 +37,10 @@ pub struct ResolutionOptions {
     /// `$lib` is added for any directory holding a `svelte.config.*` that does
     /// not map it already.
     pub path_aliases: Vec<PathAliases>,
+    /// JavaScript/TypeScript packages of the tree, e.g. from
+    /// [`parse_package_json`], so a bare specifier naming one resolves to its
+    /// files. Path aliases take precedence.
+    pub node_packages: Vec<NodePackage>,
     /// Rust packages, e.g. from [`parse_cargo_manifest`], so crates are found by
     /// their real name. Without them, a crate is named after its directory.
     pub cargo_packages: Vec<CargoPackage>,
@@ -96,7 +102,8 @@ pub fn resolve_dependencies(
     let python = python::PythonResolver::new(&known);
     let java = java::JavaResolver::new(analyses);
     let path_aliases = aliases::with_sveltekit_defaults(&options.path_aliases, &known);
-    let javascript = javascript::JavaScriptResolver::new(&known, &path_aliases);
+    let javascript =
+        javascript::JavaScriptResolver::new(&known, &path_aliases, &options.node_packages);
     let rust = rust::RustResolver::new(&known, analyses, &options.cargo_packages);
 
     let resolve_path = |analysis: &FileAnalysis, path: &ImportPath| match analysis.language {
@@ -301,6 +308,39 @@ mod tests {
                 edge("src/ui/index.ts", "src/ui/button.ts", &[]),
                 edge("src/ui/index.ts", "src/ui/cards/index.ts", &[]),
                 edge("src/ui/cards/index.ts", "src/ui/cards/card.ts", &[]),
+            ]
+        );
+    }
+
+    #[test]
+    fn namespaces_are_followed_through_barrels() {
+        let dependencies = resolve_tree(&[
+            ("src/app.ts", "import { Geometry, Units } from './shapes';"),
+            (
+                "src/shapes/index.ts",
+                "export * from './geometry';\nexport * from './units';",
+            ),
+            ("src/shapes/geometry.ts", "export namespace Geometry { }"),
+            (
+                "src/shapes/units.d.ts",
+                "export declare namespace Units { }",
+            ),
+        ]);
+        assert_eq!(
+            dependencies,
+            [
+                edge(
+                    "src/app.ts",
+                    "src/shapes/geometry.ts",
+                    &["src/shapes/index.ts"]
+                ),
+                edge(
+                    "src/app.ts",
+                    "src/shapes/units.d.ts",
+                    &["src/shapes/index.ts"]
+                ),
+                edge("src/shapes/index.ts", "src/shapes/geometry.ts", &[]),
+                edge("src/shapes/index.ts", "src/shapes/units.d.ts", &[]),
             ]
         );
     }

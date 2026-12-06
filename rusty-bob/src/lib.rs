@@ -6,6 +6,7 @@
 //! - [`analyze_file`] records a file's imports, declarations, type usages, per-function complexity and signature typing with tree-sitter.
 //! - [`resolve_dependencies`] turns those into file-to-file dependencies, plus external and unresolved imports;
 //!   [`parse_typescript_config`] and [`path_aliases`] turn `tsconfig.json` files into the aliases it needs,
+//!   [`parse_package_json`] turns `package.json` files into the packages of a JavaScript monorepo,
 //!   [`parse_cargo_manifest`] turns `Cargo.toml` files into crate names.
 //! - [`create_report`] ranks files by incoming/outgoing dependencies, finds tightly coupled groups, lists external
 //!   packages, ranks functions and files by cyclomatic and cognitive complexity, and files by weak typing × dependents.
@@ -49,9 +50,10 @@ pub use report::{
     create_report,
 };
 pub use resolution::{
-    CargoManifestError, CargoPackage, ExternalImport, PathAliases, PathMapping, Resolution,
-    ResolutionOptions, TypeScriptConfig, TypeScriptConfigError, UnresolvedImport,
-    parse_cargo_manifest, parse_typescript_config, path_aliases, resolve_dependencies,
+    CargoManifestError, CargoPackage, ExternalImport, NodePackage, PackageJsonError, PathAliases,
+    PathMapping, Resolution, ResolutionOptions, TypeScriptConfig, TypeScriptConfigError,
+    UnresolvedImport, parse_cargo_manifest, parse_package_json, parse_typescript_config,
+    path_aliases, resolve_dependencies,
 };
 pub use statistics::Statistics;
 pub use typing_report::{FileTyping, TypingReport, typing_report};
