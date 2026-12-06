@@ -56,10 +56,23 @@ pub fn dependency_graph(dependencies: &[Dependency], seed: u64) -> DependencyGra
     }
 
     let names = interner.into_names();
-    let pairs: Vec<(usize, usize)> = edges
+    let index_of: HashMap<&str, usize> = names
         .iter()
-        .map(|edge| (edge.source, edge.target))
+        .enumerate()
+        .map(|(index, name)| (name.as_str(), index))
         .collect();
+    let mut pairs: Vec<(usize, usize)> = dependencies
+        .iter()
+        .filter(|dependency| dependency.kind.is_static())
+        .map(|dependency| {
+            (
+                index_of[dependency.source.as_str()],
+                index_of[dependency.target.as_str()],
+            )
+        })
+        .collect();
+    pairs.sort_unstable();
+    pairs.dedup();
     let mut tightly_coupled = vec![false; names.len()];
     for component in strongly_connected_components(names.len(), &pairs) {
         if component.len() > 1 {
@@ -295,6 +308,17 @@ mod tests {
     fn no_external_imports_give_an_empty_external_graph() {
         let graph = external_graph(&[], 0);
         assert!(graph.nodes.is_empty() && graph.edges.is_empty());
+    }
+
+    #[test]
+    fn dynamic_imports_are_edges_but_not_coupling() {
+        let dependencies = [
+            Dependency::new("router", "page", DependencyKind::DynamicImport),
+            Dependency::new("page", "router", DependencyKind::Import),
+        ];
+        let graph = dependency_graph(&dependencies, 0);
+        assert_eq!(graph.edges.len(), 2);
+        assert!(graph.nodes.iter().all(|node| !node.tightly_coupled));
     }
 
     #[test]

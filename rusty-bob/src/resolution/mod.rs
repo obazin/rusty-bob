@@ -313,6 +313,71 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_imports_resolve_and_follow_barrels() {
+        let resolution = {
+            let files = [
+                (
+                    "src/app.tsx",
+                    "const Page = lazy(() => import('./pages/Settings'));\nconst { parse } = await import('./util');\nimport(`./locale/${language}.json`);",
+                ),
+                (
+                    "src/pages/Settings.tsx",
+                    "export default function Settings() {}",
+                ),
+                ("src/util/index.ts", "export * from './parse';"),
+                ("src/util/parse.ts", "export function parse() {}"),
+            ];
+            let analyses: Vec<FileAnalysis> = files
+                .iter()
+                .map(|(path, source_code)| {
+                    let language =
+                        Language::from_path(std::path::Path::new(path)).expect("supported");
+                    analyze_file(language, source_code.as_bytes(), path)
+                })
+                .collect();
+            let known: Vec<String> = files.iter().map(|(path, _)| (*path).to_owned()).collect();
+            resolve_dependencies(&analyses, &known, &ResolutionOptions::default())
+        };
+        let dependencies: Vec<(&str, &str, DependencyKind, Vec<String>)> = resolution
+            .dependencies
+            .iter()
+            .map(|dependency| {
+                (
+                    dependency.source.as_str(),
+                    dependency.target.as_str(),
+                    dependency.kind,
+                    dependency.via.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            dependencies,
+            [
+                (
+                    "src/app.tsx",
+                    "src/pages/Settings.tsx",
+                    DependencyKind::DynamicImport,
+                    vec![]
+                ),
+                (
+                    "src/app.tsx",
+                    "src/util/parse.ts",
+                    DependencyKind::DynamicImport,
+                    vec!["src/util/index.ts".to_owned()]
+                ),
+                (
+                    "src/util/index.ts",
+                    "src/util/parse.ts",
+                    DependencyKind::ReExport,
+                    vec![]
+                ),
+            ]
+        );
+        // `import(`./locale/${language}.json`)` names no static module.
+        assert!(resolution.unresolved_imports.is_empty());
+    }
+
+    #[test]
     fn namespaces_are_followed_through_barrels() {
         let dependencies = resolve_tree(&[
             ("src/app.ts", "import { Geometry, Units } from './shapes';"),

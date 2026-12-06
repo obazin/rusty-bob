@@ -9,6 +9,7 @@ use serde::Serialize;
 use crate::algorithms::strongly_connected_components;
 use crate::analysis::FileAnalysis;
 use crate::complexity_report::{ComplexityReport, complexity_report};
+use crate::dependency::Dependency;
 use crate::graph::Interner;
 use crate::resolution::{Resolution, UnresolvedImport};
 use crate::statistics::Statistics;
@@ -99,7 +100,7 @@ pub fn create_report(resolution: &Resolution, analyses: &[FileAnalysis]) -> Repo
         },
         outgoing_dependencies,
         incoming_dependencies,
-        tightly_coupled_groups: tightly_coupled_groups(&edges),
+        tightly_coupled_groups: tightly_coupled_groups(&static_edges(resolution)),
         external_packages: external_packages(resolution),
         unresolved_imports: resolution.unresolved_imports.clone(),
         complexity: complexity_report(analyses),
@@ -109,10 +110,24 @@ pub fn create_report(resolution: &Resolution, analyses: &[FileAnalysis]) -> Repo
 
 /// `(source, target)` pairs in first-seen order, each once whatever its kinds.
 fn distinct_edges(resolution: &Resolution) -> Vec<(&str, &str)> {
+    distinct_edges_of(resolution.dependencies.iter())
+}
+
+/// [`distinct_edges`] without on-demand imports, which do not couple files into cycles.
+fn static_edges(resolution: &Resolution) -> Vec<(&str, &str)> {
+    distinct_edges_of(
+        resolution
+            .dependencies
+            .iter()
+            .filter(|dependency| dependency.kind.is_static()),
+    )
+}
+
+fn distinct_edges_of<'a>(
+    dependencies: impl Iterator<Item = &'a Dependency>,
+) -> Vec<(&'a str, &'a str)> {
     let mut seen = HashSet::new();
-    resolution
-        .dependencies
-        .iter()
+    dependencies
         .map(|dependency| (dependency.source.as_str(), dependency.target.as_str()))
         .filter(|edge| seen.insert(*edge))
         .collect()
@@ -271,6 +286,35 @@ mod tests {
                 .collect(),
             ..Resolution::default()
         }
+    }
+
+    #[test]
+    fn cycles_through_dynamic_imports_do_not_couple_files() {
+        let resolution = Resolution {
+            dependencies: vec![
+                Dependency::new("router", "page", DependencyKind::DynamicImport),
+                Dependency::new("page", "router", DependencyKind::Import),
+                Dependency::new("a", "b", DependencyKind::Import),
+                Dependency::new("b", "a", DependencyKind::DynamicImport),
+                Dependency::new("b", "a", DependencyKind::Import),
+            ],
+            ..Resolution::default()
+        };
+        let report = create_report(&resolution, &[]);
+        let groups: Vec<Vec<String>> = report
+            .tightly_coupled_groups
+            .into_iter()
+            .map(|group| group.files)
+            .collect();
+        // `b` also imports `a` statically: that cycle stays.
+        assert_eq!(groups, [vec!["a".to_owned(), "b".to_owned()]]);
+        // Dynamic imports still count as dependencies.
+        let incoming: Vec<(String, usize)> = report
+            .incoming_dependencies
+            .into_iter()
+            .map(|score| (score.item, score.count))
+            .collect();
+        assert!(incoming.contains(&("page".to_owned(), 1)));
     }
 
     #[test]

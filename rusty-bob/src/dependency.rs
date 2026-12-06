@@ -35,6 +35,8 @@ pub enum DependencyKind {
     FromImport,
     /// CommonJS `require('a')`.
     Require,
+    /// JavaScript/TypeScript `import('a')`: the module is loaded on demand.
+    DynamicImport,
     /// Rust `use a::b;`.
     Use,
     /// JavaScript/TypeScript `export … from './a'`, Rust `pub use a::b;`.
@@ -44,4 +46,13 @@ pub enum DependencyKind {
     /// A type mentioned inside a Java type declaration or a Rust struct/enum,
     /// resolved to the file declaring that type.
     TypeUsage,
+}
+
+impl DependencyKind {
+    /// Whether the target is loaded with the source rather than on demand.
+    /// A cycle through an on-demand import does not tie files together: such
+    /// imports are often there to break one.
+    pub fn is_static(self) -> bool {
+        self != Self::DynamicImport
+    }
 }

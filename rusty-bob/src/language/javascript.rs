@@ -49,6 +49,17 @@ pub(super) fn analyze(root: Node, source_code: &[u8], analysis: &mut FileAnalysi
                     DependencyKind::Require,
                     vec![Name::whole_module()],
                 ));
+            } else if let Some(argument) = dynamically_imported_module(node) {
+                let (kind, names) = match type_member(node, source_code) {
+                    Some(names) => (DependencyKind::Import, names),
+                    None => (
+                        DependencyKind::DynamicImport,
+                        dynamic_import_bindings(node, source_code),
+                    ),
+                };
+                analysis
+                    .imports
+                    .push(module_import(argument, source_code, kind, names));
             }
             // Calls nest: `wrap(require('a'))`, `describe(() => require('b'))`.
             Visit::Descend
@@ -332,6 +343,174 @@ fn required_module<'tree>(call: Node<'tree>, source_code: &[u8]) -> Option<Node<
         .named_children(&mut cursor)
         .find(|argument| argument.kind() != "comment")?;
     (first_argument.kind() == "string").then_some(first_argument)
+}
+
+/// The module string of `import('a')` (or of a template literal without
+/// substitutions); `import(variable)` names no static module.
+fn dynamically_imported_module(call: Node) -> Option<Node> {
+    let function = call.child_by_field_name("function")?;
+    if function.kind() != "import" {
+        return None;
+    }
+    let arguments = call.child_by_field_name("arguments")?;
+    let mut cursor = arguments.walk();
+    let first_argument = arguments
+        .named_children(&mut cursor)
+        .find(|argument| argument.kind() != "comment")?;
+    let is_static = match first_argument.kind() {
+        "string" => true,
+        "template_string" => !has_child_of_kind(first_argument, &["template_substitution"]),
+        _ => false,
+    };
+    is_static.then_some(first_argument)
+}
+
+/// Kinds a TypeScript `import('a')` written as a type sits under.
+const TYPE_CONTEXTS: [&str; 7] = [
+    "type_annotation",
+    "type_query",
+    "type_alias_declaration",
+    "type_arguments",
+    "interface_body",
+    "extends_type_clause",
+    "implements_clause",
+];
+
+/// For TypeScript's `import('a')` in a type (`typeof import('a')`,
+/// `import('a').Name`), the name it takes, as from `import type`: a type
+/// dependency, not a module loaded on demand. `None` outside types.
+fn type_member(call: Node, source_code: &[u8]) -> Option<Vec<Name>> {
+    let mut node = call;
+    let in_type = loop {
+        let Some(parent) = node.parent() else {
+            break false;
+        };
+        if TYPE_CONTEXTS.contains(&parent.kind()) {
+            break true;
+        }
+        // `value as import('a').T`: only the part after `as` is a type.
+        if matches!(parent.kind(), "as_expression" | "satisfies_expression") {
+            break parent
+                .named_child(1)
+                .is_some_and(|written| written.id() == node.id());
+        }
+        if parent.kind().ends_with("statement") || parent.kind() == "program" {
+            break false;
+        }
+        node = parent;
+    };
+    if !in_type {
+        return None;
+    }
+    let member = call
+        .parent()
+        .filter(|parent| parent.kind() == "member_expression")
+        .and_then(|member| member.child_by_field_name("property"))
+        .map(|property| node_text(property, source_code));
+    Some(vec![Name {
+        item: member,
+        ..Name::whole_module()
+    }])
+}
+
+/// What an `import('a')` binds, so the names it brings in resolve like those
+/// of a static import:
+/// `const { A, default: B } = await import('a')` → `A`, `default` (as `B`);
+/// `const m = await import('a')` → the module as `m`;
+/// `const Page = lazy(() => import('a'))` → `default` as `Page` (React's
+/// `lazy`, Vue's `defineAsyncComponent` and the like take the default export).
+/// Anything else takes the module as a whole.
+fn dynamic_import_bindings(call: Node, source_code: &[u8]) -> Vec<Name> {
+    let mut node = call;
+    while let Some(parent) = node.parent().filter(|parent| {
+        matches!(
+            parent.kind(),
+            "await_expression" | "parenthesized_expression"
+        )
+    }) {
+        node = parent;
+    }
+    if let Some(pattern) = declared_name(node) {
+        return match pattern.kind() {
+            "identifier" => vec![Name {
+                alias: Some(node_text(pattern, source_code)),
+                ..Name::whole_module()
+            }],
+            "object_pattern" => destructured_names(pattern, source_code),
+            _ => vec![Name::whole_module()],
+        };
+    }
+    // `wrapper(() => import('a'))` as the value of a declaration.
+    let lazy_binding = node
+        .parent()
+        .filter(|arrow| {
+            arrow.kind() == "arrow_function"
+                && arrow
+                    .child_by_field_name("body")
+                    .is_some_and(|body| body.id() == node.id())
+        })
+        .and_then(|arrow| arrow.parent())
+        .filter(|arguments| arguments.kind() == "arguments")
+        .and_then(|arguments| arguments.parent())
+        .filter(|wrapper| wrapper.kind() == "call_expression")
+        .and_then(declared_name)
+        .filter(|name| name.kind() == "identifier");
+    match lazy_binding {
+        Some(name) => vec![Name {
+            item: Some("default".to_owned()),
+            alias: Some(node_text(name, source_code)),
+            wildcard: false,
+        }],
+        None => vec![Name::whole_module()],
+    }
+}
+
+/// The name (or pattern) `value` is assigned to, when it is the value of a variable declarator.
+fn declared_name(value: Node) -> Option<Node> {
+    value
+        .parent()
+        .filter(|declarator| {
+            declarator.kind() == "variable_declarator"
+                && declarator
+                    .child_by_field_name("value")
+                    .is_some_and(|written| written.id() == value.id())
+        })
+        .and_then(|declarator| declarator.child_by_field_name("name"))
+}
+
+/// `{ A, default: B, c: { d } }` → `A`, `default` (as `B`), `c`.
+fn destructured_names(pattern: Node, source_code: &[u8]) -> Vec<Name> {
+    let mut names = Vec::new();
+    let mut cursor = pattern.walk();
+    for property in pattern.named_children(&mut cursor) {
+        match property.kind() {
+            "shorthand_property_identifier_pattern" => names.push(Name {
+                item: Some(node_text(property, source_code)),
+                ..Name::whole_module()
+            }),
+            "pair_pattern" => {
+                let Some(key) = property.child_by_field_name("key") else {
+                    continue;
+                };
+                let item = unquote(&node_text(key, source_code)).to_owned();
+                let alias = property
+                    .child_by_field_name("value")
+                    .filter(|value| value.kind() == "identifier")
+                    .map(|value| node_text(value, source_code))
+                    .filter(|alias| *alias != item);
+                names.push(Name {
+                    item: Some(item),
+                    alias,
+                    wildcard: false,
+                });
+            }
+            _ => {}
+        }
+    }
+    if names.is_empty() {
+        names.push(Name::whole_module());
+    }
+    names
 }
 
 /// Complexity rules: functions, methods and arrow functions; `if`, loops,
@@ -674,6 +853,139 @@ mod tests {
                 owned("./a", DependencyKind::Import),
                 owned("./b", DependencyKind::Import),
                 owned("c", DependencyKind::Require)
+            ]
+        );
+    }
+
+    /// `(text, kind, item, alias)` of every import path.
+    fn import_paths(
+        language: Language,
+        source_code: &str,
+    ) -> Vec<(String, DependencyKind, Option<String>, Option<String>)> {
+        analyze_file(language, source_code.as_bytes(), "src/a.ts")
+            .imports
+            .into_iter()
+            .flat_map(|import| {
+                import
+                    .paths
+                    .into_iter()
+                    .map(move |path| (import.text.clone(), import.kind, path.item, path.alias))
+            })
+            .collect()
+    }
+
+    fn path(
+        text: &str,
+        kind: DependencyKind,
+        item: Option<&str>,
+        alias: Option<&str>,
+    ) -> (String, DependencyKind, Option<String>, Option<String>) {
+        (
+            text.to_owned(),
+            kind,
+            item.map(str::to_owned),
+            alias.map(str::to_owned),
+        )
+    }
+
+    #[test]
+    fn dynamic_imports_and_what_they_bind() {
+        let source_code = "import('./plain');\nimport(`./template`);\nimport(`./locale/${language}`);\nimport(name);\nconst { A, default: B, 'c': C, D: D } = await import('./destructured');\nconst module = await import('./namespace');\nconst Page = lazy(() => import('./lazy'));\nconst Settings = React.lazy(() => import(/* chunk */ './settings'));\nexport function load() { return import('./returned'); }\nconst [first] = await import('./array');";
+        assert_eq!(
+            import_paths(Language::TypeScript, source_code),
+            [
+                path("./plain", DependencyKind::DynamicImport, None, None),
+                path("./template", DependencyKind::DynamicImport, None, None),
+                path(
+                    "./destructured",
+                    DependencyKind::DynamicImport,
+                    Some("A"),
+                    None
+                ),
+                path(
+                    "./destructured",
+                    DependencyKind::DynamicImport,
+                    Some("default"),
+                    Some("B")
+                ),
+                path(
+                    "./destructured",
+                    DependencyKind::DynamicImport,
+                    Some("c"),
+                    Some("C")
+                ),
+                path(
+                    "./destructured",
+                    DependencyKind::DynamicImport,
+                    Some("D"),
+                    None
+                ),
+                path(
+                    "./namespace",
+                    DependencyKind::DynamicImport,
+                    None,
+                    Some("module")
+                ),
+                path(
+                    "./lazy",
+                    DependencyKind::DynamicImport,
+                    Some("default"),
+                    Some("Page")
+                ),
+                path(
+                    "./settings",
+                    DependencyKind::DynamicImport,
+                    Some("default"),
+                    Some("Settings")
+                ),
+                path("./returned", DependencyKind::DynamicImport, None, None),
+                path("./array", DependencyKind::DynamicImport, None, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn imports_written_as_types_are_type_dependencies() {
+        let source_code = "type Snippet = import('svelte').Snippet;\nlet x: typeof import('./config');\ninterface Props { children?: import('svelte').Snippet<[number]> }\nconst y = value as import('./types').Shape;\nconst z = (await import('./runtime')) as Thing;\nfunction f(a: Array<import('./item').Item>) {}";
+        assert_eq!(
+            import_paths(Language::TypeScript, source_code),
+            [
+                path("svelte", DependencyKind::Import, Some("Snippet"), None),
+                path("./config", DependencyKind::Import, None, None),
+                path("svelte", DependencyKind::Import, Some("Snippet"), None),
+                path("./types", DependencyKind::Import, Some("Shape"), None),
+                path("./runtime", DependencyKind::DynamicImport, None, None),
+                path("./item", DependencyKind::Import, Some("Item"), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn dynamic_imports_in_svelte_scripts() {
+        let analysis = analyze_file(
+            Language::Svelte,
+            b"<script lang=\"ts\">\n  const Chart = lazy(() => import('./Chart.svelte'));\n  const { format } = await import('$lib/format');\n</script>\n",
+            "src/Page.svelte",
+        );
+        let paths: Vec<(String, Option<String>, Option<String>)> = analysis
+            .imports
+            .iter()
+            .flat_map(|import| {
+                import
+                    .paths
+                    .iter()
+                    .map(move |path| (import.text.clone(), path.item.clone(), path.alias.clone()))
+            })
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                (
+                    "./Chart.svelte".to_owned(),
+                    Some("default".to_owned()),
+                    Some("Chart".to_owned())
+                ),
+                ("$lib/format".to_owned(), Some("format".to_owned()), None),
             ]
         );
     }
