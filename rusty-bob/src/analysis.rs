@@ -82,6 +82,10 @@ pub struct FileAnalysis {
     /// serialized analysis: hashes mean nothing to a reader.
     #[serde(skip)]
     pub fingerprints: Vec<Fingerprint>,
+    /// Whether the file runs as a program of its own: a `#!` line, Python's
+    /// `if __name__ == "__main__":`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub executable: bool,
 }
 
 /// A markup subtree, hashed so that copies of it can be found.

@@ -10,6 +10,7 @@ use crate::algorithms::strongly_connected_components;
 use crate::analysis::FileAnalysis;
 use crate::complexity_report::{ComplexityReport, complexity_report};
 use crate::component_report::{ComponentReport, component_report};
+use crate::dead_files::{unreachable_files, unreferenced_files};
 use crate::dependency::Dependency;
 use crate::duplication_report::{DuplicationReport, duplication_report};
 use crate::graph::Interner;
@@ -30,6 +31,11 @@ pub struct Report {
     pub external_packages: Vec<ExternalPackage>,
     /// Imports that look local but match no file: worth checking by hand.
     pub unresolved_imports: Vec<UnresolvedImport>,
+    /// Files no file depends on that are not entry points: dead code,
+    /// unless something outside the conventions runs them.
+    pub unreferenced_files: Vec<String>,
+    /// Files only files outside every entry point's reach depend on.
+    pub unreachable_files: Vec<String>,
     pub complexity: ComplexityReport,
     pub typing: TypingReport,
     pub components: ComponentReport,
@@ -107,6 +113,8 @@ pub fn create_report(resolution: &Resolution, analyses: &[FileAnalysis]) -> Repo
         tightly_coupled_groups: tightly_coupled_groups(&static_edges(resolution)),
         external_packages: external_packages(resolution),
         unresolved_imports: resolution.unresolved_imports.clone(),
+        unreferenced_files: unreferenced_files(resolution, analyses),
+        unreachable_files: unreachable_files(resolution, analyses),
         complexity: complexity_report(analyses),
         typing: typing_report(resolution, analyses),
         components: component_report(resolution, analyses),

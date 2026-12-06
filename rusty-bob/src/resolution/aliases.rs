@@ -150,31 +150,42 @@ pub fn path_aliases(chain: &[(String, TypeScriptConfig)]) -> Option<PathAliases>
     })
 }
 
-/// Adds SvelteKit's built-in `$lib` → `src/lib` for every directory holding a
-/// `svelte.config.*`, unless that directory's configuration already maps it.
+/// Aliases frameworks define without a configuration file saying so: the
+/// prefix of their configuration file's name, and each pattern with its
+/// target relative to the directory holding it.
 ///
-/// SvelteKit writes this alias into a generated `.svelte-kit/tsconfig.json`,
-/// which a fresh clone does not have yet.
-pub(super) fn with_sveltekit_defaults(
+/// SvelteKit writes `$lib` into a generated `.svelte-kit/tsconfig.json`,
+/// which a fresh clone does not have yet; Docusaurus resolves `@site` itself.
+const FRAMEWORK_ALIASES: [(&str, [(&str, &str); 2]); 2] = [
+    (
+        "svelte.config.",
+        [("$lib", "src/lib"), ("$lib/*", "src/lib/*")],
+    ),
+    ("docusaurus.config.", [("@site", ""), ("@site/*", "*")]),
+];
+
+/// Adds the aliases of [`FRAMEWORK_ALIASES`] for every directory holding a
+/// framework's configuration file, unless that directory's configuration
+/// already maps the pattern.
+pub(super) fn with_framework_defaults(
     aliases: &[PathAliases],
     known: impl IntoIterator<Item = impl AsRef<str>>,
 ) -> Vec<PathAliases> {
     let mut aliases = aliases.to_vec();
-    let mut directories: Vec<String> = known
+    let mut defaults: Vec<(String, &[(&str, &str)])> = known
         .into_iter()
         .filter_map(|path| {
             let path = path.as_ref();
             let file_name = path.rsplit('/').next().unwrap_or(path);
-            matches!(
-                file_name,
-                "svelte.config.js" | "svelte.config.ts" | "svelte.config.mjs" | "svelte.config.cjs"
-            )
-            .then(|| parent_directory(path).to_owned())
+            FRAMEWORK_ALIASES
+                .iter()
+                .find(|(prefix, _)| file_name.starts_with(prefix))
+                .map(|(_, patterns)| (parent_directory(path).to_owned(), patterns.as_slice()))
         })
         .collect();
-    directories.sort();
-    directories.dedup();
-    for directory in directories {
+    defaults.sort();
+    defaults.dedup();
+    for (directory, patterns) in defaults {
         let position = match aliases
             .iter()
             .position(|scope| scope.directory == directory)
@@ -188,12 +199,15 @@ pub(super) fn with_sveltekit_defaults(
                 aliases.len() - 1
             }
         };
-        let library = join(&directory, ["src", "lib"]);
-        for (pattern, target) in [("$lib", library.clone()), ("$lib/*", join(&library, ["*"]))] {
+        for (pattern, target) in patterns {
             let mappings = &mut aliases[position].mappings;
-            if !mappings.iter().any(|mapping| mapping.pattern == pattern) {
+            if !mappings.iter().any(|mapping| mapping.pattern == *pattern) {
+                let target = match target.is_empty() {
+                    true => directory.clone(),
+                    false => join(&directory, [*target]),
+                };
                 mappings.push(PathMapping {
-                    pattern: pattern.to_owned(),
+                    pattern: (*pattern).to_owned(),
                     targets: vec![target],
                 });
             }
@@ -401,12 +415,27 @@ mod tests {
     }
 
     #[test]
+    fn docusaurus_aliases_the_site_directory() {
+        let aliases = with_framework_defaults(&[], ["dev-docs/docusaurus.config.js"]);
+        assert_eq!(
+            aliases,
+            [PathAliases {
+                directory: "dev-docs".to_owned(),
+                mappings: vec![
+                    mapping("@site", &["dev-docs"]),
+                    mapping("@site/*", &["dev-docs/*"])
+                ],
+            }]
+        );
+    }
+
+    #[test]
     fn sveltekit_defaults_fill_only_missing_patterns() {
         let configured = [PathAliases {
             directory: String::new(),
             mappings: vec![mapping("$lib", &["custom"])],
         }];
-        let aliases = with_sveltekit_defaults(
+        let aliases = with_framework_defaults(
             &configured,
             ["svelte.config.js", "web/svelte.config.ts", "src/a.ts"],
         );

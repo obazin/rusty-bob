@@ -78,6 +78,12 @@ pub(super) fn analyze(root: Node, source_code: &[u8], analysis: &mut FileAnalysi
                     }),
                 }
             }
+            "macro_invocation" => {
+                if let Some(import) = included_file(node, source_code, &analysis.path) {
+                    analysis.imports.push(import);
+                }
+                push_children_reversed(node, module, &mut pending);
+            }
             "struct_item" | "enum_item" => {
                 if let Some(name) = node.child_by_field_name("name") {
                     let item_name = node_text(name, source_code);
@@ -117,6 +123,32 @@ pub(super) fn analyze(root: Node, source_code: &[u8], analysis: &mut FileAnalysi
         }
     }
     qualify_names_in_scope(root, source_code, &mut analysis.imports);
+}
+
+/// `include_str!("../assets/page.html")`, `include_bytes!`, `include!`: a
+/// reference to a file, relative to the including one. Paths built by other
+/// macros (`concat!(env!("OUT_DIR"), …)`) are left out.
+fn included_file(invocation: Node, source_code: &[u8], file_path: &str) -> Option<Import> {
+    let name = node_text(invocation.child_by_field_name("macro")?, source_code);
+    if !matches!(name.as_str(), "include_str" | "include_bytes" | "include") {
+        return None;
+    }
+    let arguments = invocation
+        .named_child(1)
+        .filter(|node| node.kind() == "token_tree")?;
+    let literal = arguments.named_child(0).filter(|literal| {
+        literal.kind() == "string_literal" && arguments.named_child_count() == 1
+    })?;
+    let written = node_text(literal.named_child(0)?, source_code);
+    let file = normalize(&join(parent_directory(file_path), [written.as_str()]))?;
+    Some(Import {
+        paths: vec![ImportPath {
+            file: Some(file),
+            ..ImportPath::absolute(Vec::new())
+        }],
+        text: written,
+        kind: DependencyKind::Reference,
+    })
 }
 
 /// The value of a `#[path = "…"]` attribute on `item`, among the attributes just before it.
@@ -606,6 +638,35 @@ mod tests {
         );
         // The statement keeps its text as written.
         assert_eq!(analysis.imports[2].text, "Weakness::{Dynamic, Missing}");
+    }
+
+    #[test]
+    fn included_files_are_references() {
+        let analysis = analyze_file(
+            Language::Rust,
+            b"const PAGE: &str = include_str!(\"../assets/page.html\");\nfn icon() -> &'static [u8] { include_bytes!(\"icon.png\") }\ninclude!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\nconst ESCAPED: &str = include_str!(\"../../../outside.txt\");",
+            "cli/src/page.rs",
+        );
+        let references: Vec<(String, DependencyKind, Option<String>)> = analysis
+            .imports
+            .into_iter()
+            .map(|import| (import.text, import.kind, import.paths[0].file.clone()))
+            .collect();
+        assert_eq!(
+            references,
+            [
+                (
+                    "../assets/page.html".to_owned(),
+                    DependencyKind::Reference,
+                    Some("cli/assets/page.html".to_owned())
+                ),
+                (
+                    "icon.png".to_owned(),
+                    DependencyKind::Reference,
+                    Some("cli/src/icon.png".to_owned())
+                ),
+            ]
+        );
     }
 
     #[test]

@@ -20,6 +20,7 @@ mod analysis;
 pub mod commits;
 mod complexity_report;
 mod component_report;
+mod dead_files;
 mod dependency;
 mod duplication_report;
 mod graph;
@@ -41,6 +42,7 @@ pub use complexity_report::{
 pub use component_report::{
     ComponentReport, ComponentUse, ExternalComponent, UnrenderedComponent, component_report,
 };
+pub use dead_files::{unreachable_files, unreferenced_files};
 pub use dependency::{Dependency, DependencyKind};
 pub use duplication_report::{DuplicateGroup, DuplicationReport, Occurrence, duplication_report};
 pub use graph::{
@@ -56,10 +58,11 @@ pub use report::{
     create_report,
 };
 pub use resolution::{
-    CargoManifestError, CargoPackage, ComponentTarget, ExternalImport, NodePackage,
-    PackageJsonError, PathAliases, PathMapping, RenderedComponent, Resolution, ResolutionOptions,
-    TypeScriptConfig, TypeScriptConfigError, UnresolvedImport, parse_cargo_manifest,
-    parse_package_json, parse_typescript_config, path_aliases, resolve_dependencies,
+    CargoManifestError, CargoPackage, ComponentTarget, EntryPoint, EntryPointKind, ExternalImport,
+    NodePackage, PackageJsonError, PathAliases, PathMapping, RenderedComponent, Resolution,
+    ResolutionOptions, TypeScriptConfig, TypeScriptConfigError, UnresolvedImport,
+    parse_cargo_manifest, parse_package_json, parse_typescript_config, path_aliases,
+    resolve_dependencies,
 };
 pub use statistics::Statistics;
 pub use typing_report::{FileTyping, TypingReport, typing_report};

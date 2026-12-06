@@ -18,12 +18,18 @@ use super::{join, normalize, parent_directory};
 pub struct NodePackage {
     /// The directory holding `package.json`, relative to the tree root; `""` for the root.
     pub directory: String,
-    /// `name`, as specifiers write it: `ui`, `@scope/ui`.
+    /// `name`, as specifiers write it: `ui`, `@scope/ui`. Empty for a
+    /// manifest without one, such as a monorepo root, which no specifier names.
     pub name: String,
     /// Specifier patterns (`@scope/ui`, `@scope/ui/*`) and the files they may
     /// mean, relative to the tree root, best first. A target is looked up like
-    /// a relative specifier: as written, with an extension, as a directory index.
+    /// a relative specifier: as written, with an extension, as a directory
+    /// index. None without a name.
     pub entry_points: Vec<PathMapping>,
+    /// Files the package runs, relative to the tree root: the scripts its
+    /// `scripts` commands name (`node scripts/build.mjs`, `tsx src/cli.ts`)
+    /// and its `bin` executables. They may not exist, nor have an extension.
+    pub scripts: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,8 +50,7 @@ impl std::error::Error for PackageJsonError {}
 /// bundlers and Node read.
 const MAIN_FIELDS: [&str; 5] = ["source", "types", "typings", "module", "main"];
 
-/// Parses the `package.json` at `path` (relative to the tree root). A
-/// manifest without a `name`, such as a monorepo root, gives `None`.
+/// Parses the `package.json` at `path` (relative to the tree root).
 ///
 /// The package itself (`@scope/ui`) leads to the targets of `exports["."]`,
 /// then of the main fields, then to `src/index` and the package directory's
@@ -58,15 +63,21 @@ pub fn parse_package_json(path: &str, text: &str) -> Result<Option<NodePackage>,
     let manifest: Value = serde_json::from_str(text).map_err(|error| PackageJsonError {
         message: error.to_string(),
     })?;
-    let Some(name) = manifest.get("name").and_then(Value::as_str) else {
-        return Ok(None);
-    };
     let directory = parent_directory(path);
     let in_package = |targets: Vec<String>| -> Vec<String> {
         targets
             .iter()
             .filter_map(|target| normalize(&join(directory, [target.as_str()])))
             .collect()
+    };
+    let scripts = in_package(script_files(&manifest));
+    let Some(name) = manifest.get("name").and_then(Value::as_str) else {
+        return Ok(Some(NodePackage {
+            directory: directory.to_owned(),
+            name: String::new(),
+            entry_points: Vec::new(),
+            scripts,
+        }));
     };
 
     let mut subpaths = manifest.get("exports").map(export_subpaths);
@@ -110,7 +121,48 @@ pub fn parse_package_json(path: &str, text: &str) -> Result<Option<NodePackage>,
         directory: directory.to_owned(),
         name: name.to_owned(),
         entry_points,
+        scripts,
     }))
+}
+
+/// Extensions of the files a script command may run.
+const SCRIPT_EXTENSIONS: [&str; 9] = ["js", "mjs", "cjs", "ts", "mts", "cts", "jsx", "tsx", "py"];
+
+/// Files named by the `scripts` commands (`node scripts/build.mjs --watch`,
+/// `vite-node ./src/seed.ts && echo done`, `--config=tools/a.js`) and by `bin`.
+fn script_files(manifest: &Value) -> Vec<String> {
+    let mut files = Vec::new();
+    if let Some(Value::Object(scripts)) = manifest.get("scripts") {
+        for command in scripts.values().filter_map(Value::as_str) {
+            let words = command
+                .split(|character: char| character.is_whitespace() || "&|;()".contains(character))
+                .map(|word| word.trim_matches(|character| character == '"' || character == '\''))
+                .map(|word| word.rsplit_once('=').map_or(word, |(_, value)| value));
+            files.extend(
+                words
+                    .filter(|word| !word.starts_with('-') && !word.contains(['*', '$', ':']))
+                    .filter(|word| {
+                        word.rsplit_once('.').is_some_and(|(stem, extension)| {
+                            !stem.is_empty() && SCRIPT_EXTENSIONS.contains(&extension)
+                        })
+                    })
+                    .map(str::to_owned),
+            );
+        }
+    }
+    match manifest.get("bin") {
+        Some(Value::String(file)) => files.push(file.clone()),
+        Some(Value::Object(commands)) => {
+            files.extend(
+                commands
+                    .values()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            );
+        }
+        _ => {}
+    }
+    files
 }
 
 /// `exports` as `(subpath, targets)` pairs. A string, a list or an object of
@@ -269,7 +321,49 @@ mod tests {
 
     #[test]
     fn unnamed_and_invalid_manifests() {
-        assert_eq!(parse("package.json", r#"{ "private": true }"#), None);
+        let root = parse(
+            "package.json",
+            r#"{ "private": true, "scripts": { "seed": "tsx scripts/seed.ts" } }"#,
+        )
+        .expect("parsed");
+        assert_eq!(root.name, "");
+        assert!(root.entry_points.is_empty());
+        assert_eq!(root.scripts, ["scripts/seed.ts"]);
         assert!(parse_package_json("package.json", "{").is_err());
+    }
+
+    #[test]
+    fn scripts_and_executables_are_files_the_package_runs() {
+        let package = parse(
+            "tools/cli/package.json",
+            r#"{
+                "name": "cli",
+                "bin": { "cli": "./bin/cli.js", "cli-dev": "src/dev.ts" },
+                "scripts": {
+                    "build": "node scripts/build.mjs --watch && tsc -p .",
+                    "seed": "vite-node ./src/seed.ts; echo done",
+                    "lint": "eslint --config=config/eslint.cjs 'src/**/*.ts'",
+                    "python": "python3 tools/report.py | tee out.txt",
+                    "env": "cross-env NODE_ENV=production webpack",
+                    "remote": "node https://example.com/a.js",
+                    "versions": "echo $npm_package_version.js"
+                }
+            }"#,
+        )
+        .expect("named");
+        assert_eq!(
+            package.scripts,
+            [
+                "tools/cli/scripts/build.mjs",
+                "tools/cli/src/seed.ts",
+                "tools/cli/config/eslint.cjs",
+                "tools/cli/tools/report.py",
+                "tools/cli/bin/cli.js",
+                "tools/cli/src/dev.ts",
+            ]
+        );
+        let library =
+            parse("package.json", r#"{ "name": "lib", "bin": "cli.js" }"#).expect("named");
+        assert_eq!(library.scripts, ["cli.js"]);
     }
 }

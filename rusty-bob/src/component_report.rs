@@ -27,7 +27,9 @@ pub struct ComponentReport {
     pub single_use: Vec<ComponentUse>,
     /// Defined components that nothing renders, those no other file imports
     /// first: dead code, unless they are passed around as values (routes,
-    /// `component={Page}`), which a file importing them suggests.
+    /// `component={Page}`), which a file importing them suggests. Components
+    /// of entry points (pages and layouts of a router, stories, tests) are
+    /// rendered by the framework and left out.
     pub unrendered: Vec<UnrenderedComponent>,
     /// Components of packages outside the tree, rendered by the most files first.
     pub external: Vec<ExternalComponent>,
@@ -150,6 +152,11 @@ pub fn component_report(resolution: &Resolution, analyses: &[FileAnalysis]) -> C
         .collect();
     let uses: Vec<ComponentUse> = uses.into_iter().map(|(component, _)| component).collect();
 
+    let entry_points: HashSet<&str> = resolution
+        .entry_points
+        .iter()
+        .map(|entry_point| entry_point.path.as_str())
+        .collect();
     let mut importers: HashMap<&str, HashSet<&str>> = HashMap::new();
     for dependency in &resolution.dependencies {
         importers
@@ -166,7 +173,8 @@ pub fn component_report(resolution: &Resolution, analyses: &[FileAnalysis]) -> C
                 .map(move |definition| (analysis.path.as_str(), definition))
         })
         .filter(|(file, definition)| {
-            !rendered.contains_key(&((*file).to_owned(), definition.name.clone()))
+            !entry_points.contains(file)
+                && !rendered.contains_key(&((*file).to_owned(), definition.name.clone()))
         })
         .map(|(file, definition)| UnrenderedComponent {
             file: file.to_owned(),
@@ -367,6 +375,24 @@ mod tests {
             [component_use("src/Card.tsx", "Base", Some(1), 3, 1)]
         );
         assert_eq!(report.unrendered, [unrendered("src/App.tsx", "App", 2, 0)]);
+    }
+
+    #[test]
+    fn components_of_entry_points_are_rendered_by_their_framework() {
+        let report = report(&[
+            ("svelte.config.js", ""),
+            ("src/routes/+page.svelte", "<h1>Home</h1>"),
+            ("src/routes/+layout.svelte", "<slot />"),
+            (
+                "src/lib/Button.stories.tsx",
+                "export const Primary = () => <button />;",
+            ),
+            ("src/lib/Unused.svelte", "<div />"),
+        ]);
+        assert_eq!(
+            report.unrendered,
+            [unrendered("src/lib/Unused.svelte", "Unused", 1, 0)]
+        );
     }
 
     #[test]

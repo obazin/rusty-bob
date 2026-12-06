@@ -10,6 +10,7 @@ pub(super) fn analyze(root: Node, source_code: &[u8], analysis: &mut FileAnalysi
     let mut cursor = root.walk();
     for statement in root.named_children(&mut cursor) {
         declared_names(statement, source_code, &mut analysis.declarations);
+        analysis.executable |= is_main_guard(statement, source_code);
     }
     visit_descendants(root, |node| match node.kind() {
         "import_statement" => {
@@ -308,8 +309,40 @@ fn escape_hatch(node: Node, source_code: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// `if __name__ == "__main__":` at the top of a module.
+fn is_main_guard(statement: Node, source_code: &[u8]) -> bool {
+    statement.kind() == "if_statement"
+        && statement
+            .child_by_field_name("condition")
+            .is_some_and(|condition| {
+                let text = node_text(condition, source_code);
+                text.contains("__name__") && text.contains("__main__")
+            })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn main_guards_and_shebangs_make_a_file_executable() {
+        let executable = |source_code: &str| {
+            crate::language::analyze_file(
+                crate::analysis::Language::Python,
+                source_code.as_bytes(),
+                "run.py",
+            )
+            .executable
+        };
+        assert!(executable(
+            "def main(): ...\n\nif __name__ == \"__main__\":\n    main()\n"
+        ));
+        assert!(executable("if '__main__' == __name__:\n    pass\n"));
+        assert!(executable("#!/usr/bin/env python3\nprint(1)\n"));
+        assert!(!executable(
+            "def main():\n    if __name__ == '__main__':\n        pass\n"
+        ));
+        assert!(!executable("import os\n"));
+    }
+
     use crate::analysis::{ImportPath, Language};
     use crate::dependency::DependencyKind;
     use crate::language::analyze_file;

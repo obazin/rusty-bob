@@ -59,6 +59,10 @@ impl<'a> JavaScriptResolver<'a> {
                 .or_else(|| self.resolve_package(file, path))
                 .unwrap_or_else(|| package(&path.segments));
         }
+        // SvelteKit generates `./$types` for each route, outside the tree.
+        if path.segments.last().is_some_and(|last| last == "$types") {
+            return PathResolution::Files(Vec::new());
+        }
         let Some(target) = relative_base(&file.path, path.relative_level)
             .and_then(|base| normalize(&join(base, path.segments.iter().map(String::as_str))))
         else {
@@ -98,9 +102,10 @@ impl<'a> JavaScriptResolver<'a> {
             .packages
             .iter()
             .filter(|package| {
-                specifier
-                    .strip_prefix(package.name.as_str())
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                !package.name.is_empty()
+                    && specifier
+                        .strip_prefix(package.name.as_str())
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
             })
             .min_by_key(|package| !encloses(&package.directory, &file.path))?;
         let found = best_mapping(&package.entry_points, &specifier)
@@ -140,7 +145,7 @@ fn package(segments: &[String]) -> PathResolution {
 
 /// Files a specifier may mean, in lookup order: exact, TypeScript source of
 /// a compiled name, with an extension, then a directory index.
-fn candidates(target: &str) -> Vec<String> {
+pub(super) fn candidates(target: &str) -> Vec<String> {
     let mut candidates = vec![target.to_owned()];
     for (compiled, sources) in COMPILED_EXTENSIONS {
         if let Some(stem) = target.strip_suffix(compiled) {
@@ -211,6 +216,21 @@ mod tests {
     }
 
     #[test]
+    fn sveltekit_generated_types_lead_nowhere() {
+        let known: HashSet<&str> = ["src/routes/+page.svelte"].into_iter().collect();
+        let resolver = JavaScriptResolver::new(&known, &[], &[]);
+        let page = analyze_file(
+            Language::Svelte,
+            b"<script lang=\"ts\">\n  import type { PageData } from './$types';\n</script>",
+            "src/routes/+page.svelte",
+        );
+        assert_eq!(
+            resolver.resolve(&page, &page.imports[0].paths[0]),
+            PathResolution::Files(Vec::new())
+        );
+    }
+
+    #[test]
     fn bare_specifiers_are_packages() {
         assert_eq!(
             resolve_all(
@@ -231,7 +251,7 @@ mod tests {
         source_code: &str,
     ) -> Vec<PathResolution> {
         let known: HashSet<&str> = tree.iter().copied().collect();
-        let aliases = crate::resolution::aliases::with_sveltekit_defaults(aliases, tree);
+        let aliases = crate::resolution::aliases::with_framework_defaults(aliases, tree);
         let resolver = JavaScriptResolver::new(&known, &aliases, &[]);
         let analysis = analyze_file(Language::TypeScript, source_code.as_bytes(), file);
         analysis

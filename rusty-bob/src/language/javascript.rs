@@ -67,6 +67,56 @@ pub(super) fn analyze(root: Node, source_code: &[u8], analysis: &mut FileAnalysi
         _ => Visit::Descend,
     });
     re_export_imported_bindings(root, source_code, analysis);
+    if is_configuration_file(&analysis.path) {
+        configured_files(root, source_code, analysis);
+    }
+}
+
+/// `vite.config.ts`, `vitest.config.mts`, `.eslintrc.cjs`: files a tool loads.
+fn is_configuration_file(path: &str) -> bool {
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    file_name.contains(".config.") || (file_name.starts_with('.') && file_name.contains("rc."))
+}
+
+/// Configuration names the files a tool loads as strings: `input:
+/// './server/app.ts'`, `setupFiles: ['./test/setup.ts']`. Each relative path
+/// written in full (no glob, no interpolation) becomes a reference.
+fn configured_files(root: Node, source_code: &[u8], analysis: &mut FileAnalysis) {
+    let mut references = Vec::new();
+    visit_descendants(root, |node| {
+        let literal = match node.kind() {
+            "string" => true,
+            "template_string" => {
+                let mut cursor = node.walk();
+                !node
+                    .named_children(&mut cursor)
+                    .any(|child| child.kind() == "template_substitution")
+            }
+            _ => return Visit::Descend,
+        };
+        let text = node_text(node, source_code);
+        let written = unquote(&text);
+        let path = specifier_path(written);
+        let names_a_file = literal
+            && (written.starts_with("./") || written.starts_with("../"))
+            && !written.contains(['*', '{', '[', ' '])
+            && !path.segments.is_empty();
+        let seen = analysis
+            .imports
+            .iter()
+            .chain(&references)
+            .any(|import| import.text == written);
+        if names_a_file && !seen {
+            references.push(module_import(
+                node,
+                source_code,
+                DependencyKind::Reference,
+                vec![Name::whole_module()],
+            ));
+        }
+        Visit::Skip
+    });
+    analysis.imports.extend(references);
 }
 
 /// `import Root from './card.svelte'; export { Root as Card }` passes the
@@ -882,6 +932,37 @@ mod tests {
 
     fn owned(text: &str, kind: DependencyKind) -> (String, DependencyKind) {
         (text.to_owned(), kind)
+    }
+
+    #[test]
+    fn configuration_files_reference_the_files_they_name() {
+        let references = |path: &str, source_code: &str| -> Vec<(String, DependencyKind)> {
+            analyze_file(Language::TypeScript, source_code.as_bytes(), path)
+                .imports
+                .into_iter()
+                .map(|import| (import.text, import.kind))
+                .collect()
+        };
+        let source_code = "import { defineConfig } from 'vite';\nimport shared from './shared.config';\nexport default defineConfig({\n  root: './',\n  build: { input: './server/app.ts', outDir: `../dist` },\n  test: { setupFiles: ['./test/setup.ts', './server/app.ts'], include: ['./src/**/*.test.ts'] },\n  alias: { pages: `./src/${name}` },\n  plugins: [shared, 'name with ./ inside'],\n});";
+        assert_eq!(
+            references("web/vite.config.ts", source_code),
+            [
+                owned("vite", DependencyKind::Import),
+                owned("./shared.config", DependencyKind::Import),
+                owned("./server/app.ts", DependencyKind::Reference),
+                owned("../dist", DependencyKind::Reference),
+                owned("./test/setup.ts", DependencyKind::Reference),
+            ]
+        );
+        assert_eq!(
+            references(
+                ".eslintrc.cjs",
+                "module.exports = { extends: ['./base.js'] };"
+            ),
+            [owned("./base.js", DependencyKind::Reference)]
+        );
+        // Elsewhere, a string is only a string.
+        assert!(references("src/routes.ts", source_code).len() == 2);
     }
 
     #[test]

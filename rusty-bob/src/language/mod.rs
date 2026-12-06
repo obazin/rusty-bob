@@ -64,6 +64,7 @@ pub fn analyze_file(language: Language, source_code: &[u8], path: &str) -> FileA
         component_usages: Vec::new(),
         components: Vec::new(),
         fingerprints: Vec::new(),
+        executable: source_code.starts_with(b"#!"),
     };
     let (syntax, included_ranges) = match language {
         Language::Java => (Syntax::Java, Vec::new()),

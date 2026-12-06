@@ -16,6 +16,7 @@ mod javascript;
 mod node_package;
 mod python;
 mod re_exports;
+mod routing;
 mod rust;
 
 use std::collections::{BTreeSet, HashSet};
@@ -32,13 +33,15 @@ pub use aliases::{
 pub use cargo::{CargoManifestError, CargoPackage, parse_cargo_manifest};
 pub use components::{ComponentTarget, RenderedComponent};
 pub use node_package::{NodePackage, PackageJsonError, parse_package_json};
+pub use routing::{EntryPoint, EntryPointKind};
 
 /// Configuration that file layout alone cannot reveal.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ResolutionOptions {
     /// JavaScript/TypeScript path aliases, e.g. from [`path_aliases`]. SvelteKit's
-    /// `$lib` is added for any directory holding a `svelte.config.*` that does
-    /// not map it already.
+    /// `$lib` is added for any directory holding a `svelte.config.*`, and
+    /// Docusaurus's `@site` for any holding a `docusaurus.config.*`, unless
+    /// that directory's configuration maps them already.
     pub path_aliases: Vec<PathAliases>,
     /// JavaScript/TypeScript packages of the tree, e.g. from
     /// [`parse_package_json`], so a bare specifier naming one resolves to its
@@ -60,6 +63,15 @@ pub struct Resolution {
     /// Every component rendered in the tree, in file order, and what it is.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub component_usages: Vec<RenderedComponent>,
+    /// Files that run without being imported: routes, tests, configuration,
+    /// scripts, package and crate entry points. Sorted by path.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub entry_points: Vec<EntryPoint>,
+    /// Dependencies a framework makes by convention, without an import (a
+    /// page on its layout). Kept apart from `dependencies` so that rankings
+    /// reflect the code: every page would otherwise lean on the root layout.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub framework_dependencies: Vec<Dependency>,
 }
 
 /// An import of a package outside the analysed tree: standard library,
@@ -107,7 +119,7 @@ pub fn resolve_dependencies(
         .collect();
     let python = python::PythonResolver::new(&known);
     let java = java::JavaResolver::new(analyses);
-    let path_aliases = aliases::with_sveltekit_defaults(&options.path_aliases, &known);
+    let path_aliases = aliases::with_framework_defaults(&options.path_aliases, &known);
     let javascript =
         javascript::JavaScriptResolver::new(&known, &path_aliases, &options.node_packages);
     let rust = rust::RustResolver::new(&known, analyses, &options.cargo_packages);
@@ -117,6 +129,14 @@ pub fn resolve_dependencies(
         match analysis.language {
             Language::Python => python.resolve_with_item(analysis, path),
             Language::Java => (java.resolve(path), None),
+            // A path a configuration file names may be an output, or
+            // a file the tool creates: missing, it is no error.
+            Language::JavaScript | Language::TypeScript if kind == DependencyKind::Reference => {
+                match javascript.resolve_with_item(analysis, path) {
+                    (PathResolution::Unresolved, item) => (PathResolution::Files(Vec::new()), item),
+                    resolved => resolved,
+                }
+            }
             Language::JavaScript | Language::TypeScript | Language::Tsx | Language::Svelte => {
                 javascript.resolve_with_item(analysis, path)
             }
@@ -208,6 +228,14 @@ pub fn resolve_dependencies(
     }
     resolution.component_usages =
         components::resolve_component_usages(analyses, &resolve_path, &follower);
+    let conventions = routing::conventions(
+        analyses,
+        &known,
+        &options.node_packages,
+        &options.cargo_packages,
+    );
+    resolution.entry_points = conventions.entry_points;
+    resolution.framework_dependencies = conventions.framework_dependencies;
     resolution
 }
 

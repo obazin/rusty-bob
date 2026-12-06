@@ -72,6 +72,20 @@ fn target(
     let mut segments = usage.name.split('.');
     let first = segments.next().unwrap_or_default();
     let member = segments.next();
+    let here = || ComponentTarget::Component {
+        file: analysis.path.clone(),
+        item: Some(first.to_owned()),
+    };
+    // A component defined here cannot share its name with an imported
+    // value, only with an imported type (`import type { SortFilterItem }`
+    // beside `function SortFilterItem`): the definition is the one rendered.
+    if analysis
+        .components
+        .iter()
+        .any(|definition| definition.name == first)
+    {
+        return here();
+    }
     if let Some((kind, path)) = binding(analysis, first) {
         return match resolve(analysis, kind, path) {
             (PathResolution::Files(files), item) => {
@@ -97,19 +111,12 @@ fn target(
             (PathResolution::Unresolved, _) => ComponentTarget::Unresolved,
         };
     }
-    let declared = analysis
-        .components
+    if analysis
+        .declarations
         .iter()
-        .any(|definition| definition.name == first)
-        || analysis
-            .declarations
-            .iter()
-            .any(|declaration| declaration == first);
-    if declared {
-        ComponentTarget::Component {
-            file: analysis.path.clone(),
-            item: Some(first.to_owned()),
-        }
+        .any(|declaration| declaration == first)
+    {
+        here()
     } else {
         ComponentTarget::Unresolved
     }
@@ -296,6 +303,28 @@ mod tests {
                 "src/App.tsx",
                 "Icons",
                 component("src/icons.tsx", None)
+            )]
+        );
+    }
+
+    #[test]
+    fn a_component_defined_here_wins_over_an_imported_type_of_its_name() {
+        let file = "components/filter/item.tsx";
+        assert_eq!(
+            targets(&[
+                (
+                    file,
+                    "import type { SortFilterItem } from './types';\nfunction SortFilterItem({ item }: { item: SortFilterItem }) {\n  return <a>{item.title}</a>;\n}\nexport function FilterItem({ item }) {\n  return <SortFilterItem item={item} />;\n}",
+                ),
+                (
+                    "components/filter/types.ts",
+                    "export type SortFilterItem = { title: string };"
+                ),
+            ]),
+            [row(
+                file,
+                "SortFilterItem",
+                component(file, Some("SortFilterItem"))
             )]
         );
     }

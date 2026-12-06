@@ -39,6 +39,10 @@ pub enum DependencyKind {
     DynamicImport,
     /// HTML `<script src>`, `<link href>`, `<img src>`…: a file the page loads.
     Reference,
+    /// A file a framework uses by convention, without an import: a SvelteKit
+    /// or Next.js page rendered inside its layout, a page's `load` file, a
+    /// React Router route inside the root.
+    Framework,
     /// Rust `use a::b;`.
     Use,
     /// JavaScript/TypeScript `export … from './a'`, Rust `pub use a::b;`.
