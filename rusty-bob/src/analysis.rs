@@ -11,8 +11,14 @@ use crate::dependency::DependencyKind;
 #[serde(rename_all = "lowercase")]
 pub enum Language {
     Java,
+    /// JavaScript, JSX included.
     JavaScript,
     TypeScript,
+    /// TypeScript with JSX, which needs a grammar of its own: `<T>value` is
+    /// an element there, not a type assertion.
+    Tsx,
+    /// Svelte components, analysed through their `<script>` blocks.
+    Svelte,
     Python,
     Rust,
 }
@@ -22,8 +28,10 @@ impl Language {
     pub fn from_extension(extension: &str) -> Option<Self> {
         match extension {
             "java" => Some(Self::Java),
-            "js" => Some(Self::JavaScript),
-            "ts" => Some(Self::TypeScript),
+            "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
+            "ts" | "mts" | "cts" => Some(Self::TypeScript),
+            "tsx" => Some(Self::Tsx),
+            "svelte" => Some(Self::Svelte),
             "py" => Some(Self::Python),
             "rs" => Some(Self::Rust),
             _ => None,
@@ -56,7 +64,8 @@ pub struct FileAnalysis {
     /// Every function, method, closure and lambda, in document order.
     pub functions: Vec<FunctionMetrics>,
     /// How strongly function signatures are typed; `None` for JavaScript,
-    /// which has no type annotations.
+    /// which has no type annotations, and for Svelte components whose
+    /// scripts are JavaScript.
     pub typing: Option<TypingMetrics>,
 }
 
@@ -206,13 +215,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extensions_match_the_original_registry() {
+    fn extensions_map_to_languages() {
         assert_eq!(Language::from_extension("java"), Some(Language::Java));
         assert_eq!(Language::from_extension("js"), Some(Language::JavaScript));
         assert_eq!(Language::from_extension("ts"), Some(Language::TypeScript));
         assert_eq!(Language::from_extension("py"), Some(Language::Python));
         assert_eq!(Language::from_extension("rs"), Some(Language::Rust));
-        assert_eq!(Language::from_extension("tsx"), None);
+        assert_eq!(Language::from_extension("jsx"), Some(Language::JavaScript));
+        assert_eq!(Language::from_extension("mjs"), Some(Language::JavaScript));
+        assert_eq!(Language::from_extension("cjs"), Some(Language::JavaScript));
+        assert_eq!(Language::from_extension("mts"), Some(Language::TypeScript));
+        assert_eq!(Language::from_extension("cts"), Some(Language::TypeScript));
+        assert_eq!(Language::from_extension("tsx"), Some(Language::Tsx));
+        assert_eq!(Language::from_extension("svelte"), Some(Language::Svelte));
+        assert_eq!(Language::from_extension("vue"), None);
+        assert_eq!(
+            Language::from_path(Path::new("src/stores/game.svelte.ts")),
+            Some(Language::TypeScript)
+        );
         assert_eq!(
             Language::from_path(Path::new("src/types.d.ts")),
             Some(Language::TypeScript)

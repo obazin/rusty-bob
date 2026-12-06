@@ -15,7 +15,8 @@ use crate::resolution::Resolution;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TypingReport {
-    /// Files of languages with type annotations: all but JavaScript.
+    /// Files with type annotations: all but JavaScript and Svelte
+    /// components whose scripts are JavaScript.
     pub file_count: usize,
     pub slot_count: usize,
     pub weak_slot_count: usize,

@@ -647,6 +647,53 @@ mod tests {
     }
 
     #[test]
+    fn jsx_parses_as_javascript() {
+        let source_code = "import { Card } from './Card';\n\nexport function List({ items }) {\n  return <ul>{items.map((item) => item.done ? <Card {...item} /> : null)}</ul>;\n}\n";
+        let analysis = analyze_file(Language::JavaScript, source_code.as_bytes(), "src/List.jsx");
+        assert_eq!(
+            imports(Language::JavaScript, source_code),
+            [owned("./Card", DependencyKind::Import)]
+        );
+        assert_eq!(analysis.declarations, ["List"]);
+        let functions: Vec<(&str, usize)> = analysis
+            .functions
+            .iter()
+            .map(|function| (function.name.as_str(), function.cyclomatic_complexity))
+            .collect();
+        assert_eq!(functions, [("List", 1), ("List.<anonymous>", 2)]);
+    }
+
+    #[test]
+    fn tsx_parses_elements_and_generics() {
+        let source_code = "import type { Props } from './types';\n\nexport const Row = <T,>({ value }: Props<T>) => <td>{value as any}</td>;\n\nexport function Table(props) {\n  return <table>{props.rows.length > 0 && <Row value={1} />}</table>;\n}\n";
+        let analysis = analyze_file(Language::Tsx, source_code.as_bytes(), "src/Table.tsx");
+        assert_eq!(
+            imports(Language::Tsx, source_code),
+            [owned("./types", DependencyKind::Import)]
+        );
+        assert_eq!(analysis.declarations, ["Row", "Table"]);
+        let functions: Vec<(&str, usize)> = analysis
+            .functions
+            .iter()
+            .map(|function| (function.name.as_str(), function.cyclomatic_complexity))
+            .collect();
+        assert_eq!(functions, [("Row", 1), ("Table", 2)]);
+        let typing = analysis.typing.expect("TSX is typed");
+        let weak: Vec<(&str, Option<&str>)> = typing
+            .weak_slots
+            .iter()
+            .map(|slot| (slot.function.as_str(), slot.parameter.as_deref()))
+            .collect();
+        assert_eq!(weak, [("Table", Some("props"))]);
+        let escape_hatches: Vec<&str> = typing
+            .escape_hatches
+            .iter()
+            .map(|escape_hatch| escape_hatch.kind.as_str())
+            .collect();
+        assert_eq!(escape_hatches, ["as any"]);
+    }
+
+    #[test]
     fn names_re_exports_and_declarations() {
         let source_code = "import D, { A, B as C } from './x';\nimport * as ns from './y';\nimport './side';\nexport { E, F as G } from './e';\nexport * from './all';\nexport * as group from './group';\nexport function f() {}\nexport const h = 1, k = 2;\nexport default class {}\nconst local = 3;\nexport { local as renamed };\ninterface I {}";
         let analysis = analyze_file(Language::TypeScript, source_code.as_bytes(), "src/index.ts");

@@ -5,20 +5,36 @@ mod java;
 mod javascript;
 mod python;
 mod rust;
+mod svelte;
 mod typing;
 
 use tree_sitter::{Node, Parser};
 
 use crate::analysis::{FileAnalysis, Language};
 
-/// The tree-sitter grammar parsing `language`.
-fn grammar(language: Language) -> tree_sitter::Language {
-    match language {
-        Language::Java => tree_sitter_java::LANGUAGE.into(),
-        Language::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
-        Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-        Language::Python => tree_sitter_python::LANGUAGE.into(),
-        Language::Rust => tree_sitter_rust::LANGUAGE.into(),
+/// A grammar, and the rules analysing code written in it. A file's
+/// [`Language`] decides its syntax, except for a Svelte component, whose
+/// scripts are JavaScript or TypeScript.
+#[derive(Clone, Copy)]
+enum Syntax {
+    Java,
+    JavaScript,
+    TypeScript,
+    Tsx,
+    Python,
+    Rust,
+}
+
+impl Syntax {
+    fn grammar(self) -> tree_sitter::Language {
+        match self {
+            Self::Java => tree_sitter_java::LANGUAGE.into(),
+            Self::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
+            Self::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            Self::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+            Self::Python => tree_sitter_python::LANGUAGE.into(),
+            Self::Rust => tree_sitter_rust::LANGUAGE.into(),
+        }
     }
 }
 
@@ -29,7 +45,8 @@ fn grammar(language: Language) -> tree_sitter::Language {
 /// `path` should be relative to the analysed root with `/` separators, since
 /// [`crate::resolve_dependencies`] resolves relative imports against it.
 /// Source code that does not parse cleanly still yields whatever tree-sitter
-/// could recover.
+/// could recover. Only the `<script>` blocks of a Svelte component are
+/// analysed, with lines counted from the top of the component.
 pub fn analyze_file(language: Language, source_code: &[u8], path: &str) -> FileAnalysis {
     let mut analysis = FileAnalysis {
         path: path.to_owned(),
@@ -41,35 +58,59 @@ pub fn analyze_file(language: Language, source_code: &[u8], path: &str) -> FileA
         functions: Vec::new(),
         typing: None,
     };
+    let (syntax, included_ranges) = match language {
+        Language::Java => (Syntax::Java, Vec::new()),
+        Language::JavaScript => (Syntax::JavaScript, Vec::new()),
+        Language::TypeScript => (Syntax::TypeScript, Vec::new()),
+        Language::Tsx => (Syntax::Tsx, Vec::new()),
+        Language::Python => (Syntax::Python, Vec::new()),
+        Language::Rust => (Syntax::Rust, Vec::new()),
+        Language::Svelte => {
+            // Importing a component takes its default export.
+            analysis.declarations.push("default".to_owned());
+            let scripts = svelte::scripts(source_code);
+            if scripts.ranges.is_empty() {
+                return analysis;
+            }
+            let syntax = match scripts.typescript {
+                true => Syntax::TypeScript,
+                false => Syntax::JavaScript,
+            };
+            (syntax, scripts.ranges)
+        }
+    };
     let mut parser = Parser::new();
     parser
-        .set_language(&grammar(language))
+        .set_language(&syntax.grammar())
         .expect("bundled grammars are ABI-compatible with the tree-sitter runtime");
+    parser
+        .set_included_ranges(&included_ranges)
+        .expect("script ranges are ordered and do not overlap");
     let Some(tree) = parser.parse(source_code, None) else {
         return analysis;
     };
     let root = tree.root_node();
-    match language {
-        Language::Java => java::analyze(root, source_code, &mut analysis),
-        Language::JavaScript | Language::TypeScript => {
+    match syntax {
+        Syntax::Java => java::analyze(root, source_code, &mut analysis),
+        Syntax::JavaScript | Syntax::TypeScript | Syntax::Tsx => {
             javascript::analyze(root, source_code, &mut analysis)
         }
-        Language::Python => python::analyze(root, source_code, &mut analysis),
-        Language::Rust => rust::analyze(root, source_code, &mut analysis),
+        Syntax::Python => python::analyze(root, source_code, &mut analysis),
+        Syntax::Rust => rust::analyze(root, source_code, &mut analysis),
     }
-    let complexity_rules = match language {
-        Language::Java => &java::COMPLEXITY,
-        Language::JavaScript | Language::TypeScript => &javascript::COMPLEXITY,
-        Language::Python => &python::COMPLEXITY,
-        Language::Rust => &rust::COMPLEXITY,
+    let complexity_rules = match syntax {
+        Syntax::Java => &java::COMPLEXITY,
+        Syntax::JavaScript | Syntax::TypeScript | Syntax::Tsx => &javascript::COMPLEXITY,
+        Syntax::Python => &python::COMPLEXITY,
+        Syntax::Rust => &rust::COMPLEXITY,
     };
     analysis.functions = complexity::measure_functions(root, source_code, complexity_rules);
-    let typing_rules = match language {
-        Language::Java => Some(&java::TYPING),
-        Language::JavaScript => None,
-        Language::TypeScript => Some(&javascript::TYPING),
-        Language::Python => Some(&python::TYPING),
-        Language::Rust => Some(&rust::TYPING),
+    let typing_rules = match syntax {
+        Syntax::Java => Some(&java::TYPING),
+        Syntax::JavaScript => None,
+        Syntax::TypeScript | Syntax::Tsx => Some(&javascript::TYPING),
+        Syntax::Python => Some(&python::TYPING),
+        Syntax::Rust => Some(&rust::TYPING),
     };
     analysis.typing = typing_rules
         .map(|rules| typing::measure_typing(root, source_code, rules, complexity_rules));

@@ -129,8 +129,8 @@ enum Command {
     /// Per-file imports, declarations, type usages, function complexity and
     /// signature typing, before resolution.
     Analyses { directory: PathBuf },
-    /// File-to-file dependencies of Java, JavaScript, TypeScript, Python and
-    /// Rust files, with external and unresolved imports.
+    /// File-to-file dependencies of Java, JavaScript, TypeScript, Python,
+    /// Rust and Svelte files, with external and unresolved imports.
     Dependencies { directory: PathBuf },
     /// Rank files by incoming/outgoing dependencies, with statistics, tightly
     /// coupled groups and external packages, rank functions and files by

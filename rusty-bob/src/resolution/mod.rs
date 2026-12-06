@@ -102,7 +102,9 @@ pub fn resolve_dependencies(
     let resolve_path = |analysis: &FileAnalysis, path: &ImportPath| match analysis.language {
         Language::Python => python.resolve_with_item(analysis, path),
         Language::Java => (java.resolve(path), None),
-        Language::JavaScript | Language::TypeScript => javascript.resolve_with_item(analysis, path),
+        Language::JavaScript | Language::TypeScript | Language::Tsx | Language::Svelte => {
+            javascript.resolve_with_item(analysis, path)
+        }
         Language::Rust => rust.resolve_with_item(analysis, path),
     };
     let follower = re_exports::ReExportFollower::new(analyses, &resolve_path);
@@ -117,7 +119,11 @@ pub fn resolve_dependencies(
     let resolve_type = |analysis: &FileAnalysis, usage: &TypeUsage| match analysis.language {
         Language::Java => java.resolve_type_usage(analysis, usage),
         Language::Rust => rust.resolve_type_usage(analysis, usage),
-        Language::Python | Language::JavaScript | Language::TypeScript => None,
+        Language::Python
+        | Language::JavaScript
+        | Language::TypeScript
+        | Language::Tsx
+        | Language::Svelte => None,
     };
 
     let mut resolution = Resolution::default();
@@ -295,6 +301,74 @@ mod tests {
                 edge("src/ui/index.ts", "src/ui/button.ts", &[]),
                 edge("src/ui/index.ts", "src/ui/cards/index.ts", &[]),
                 edge("src/ui/cards/index.ts", "src/ui/cards/card.ts", &[]),
+            ]
+        );
+    }
+
+    #[test]
+    fn svelte_and_react_components_are_analysed_and_followed() {
+        let dependencies = resolve_tree(&[
+            (
+                "src/routes/+page.svelte",
+                "<script lang=\"ts\">\n  import { Button } from '../lib';\n  import Chart from '../lib/Chart.jsx';\n</script>\n<Button />",
+            ),
+            (
+                "src/lib/index.ts",
+                "export { default as Button } from './Button.svelte';",
+            ),
+            (
+                "src/lib/Button.svelte",
+                "<script>\n  import { tone } from './theme';\n</script>\n<button class={tone}></button>",
+            ),
+            ("src/lib/theme.ts", "export const tone = 'dark';"),
+            (
+                "src/lib/Chart.jsx",
+                "import { Axis } from './Axis';\nexport default () => <Axis />;",
+            ),
+            ("src/lib/Axis.tsx", "export const Axis = () => <g />;"),
+        ]);
+        assert_eq!(
+            dependencies,
+            [
+                edge(
+                    "src/routes/+page.svelte",
+                    "src/lib/Button.svelte",
+                    &["src/lib/index.ts"]
+                ),
+                edge("src/routes/+page.svelte", "src/lib/Chart.jsx", &[]),
+                edge("src/lib/index.ts", "src/lib/Button.svelte", &[]),
+                edge("src/lib/Button.svelte", "src/lib/theme.ts", &[]),
+                edge("src/lib/Chart.jsx", "src/lib/Axis.tsx", &[]),
+            ]
+        );
+    }
+
+    #[test]
+    fn module_and_commonjs_files_are_analysed() {
+        let dependencies = resolve_tree(&[
+            (
+                "src/main.mts",
+                "import { parse } from './parse.mjs';\nimport { load } from './load.cjs';",
+            ),
+            ("src/parse.mts", "export function parse() {}"),
+            (
+                "src/load.cts",
+                "import config = require('./config.cjs');\nexport function load() {}",
+            ),
+            (
+                "src/config.cjs",
+                "module.exports = require('./defaults.mjs');",
+            ),
+            ("src/defaults.mjs", "export default {};"),
+        ]);
+        assert_eq!(
+            dependencies,
+            [
+                // `./x.mjs` means `./x.mts` in TypeScript, `./x.cjs` means `./x.cts`.
+                edge("src/main.mts", "src/parse.mts", &[]),
+                edge("src/main.mts", "src/load.cts", &[]),
+                edge("src/load.cts", "src/config.cjs", &[]),
+                edge("src/config.cjs", "src/defaults.mjs", &[]),
             ]
         );
     }
