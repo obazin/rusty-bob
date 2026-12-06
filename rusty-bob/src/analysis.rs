@@ -173,6 +173,10 @@ pub struct ImportPath {
     /// (`import * as ns`, `import './x'`, `require`). Python and Rust paths end
     /// with the name instead.
     pub item: Option<String>,
+    /// The file a declaration names outright, relative to the analysed root
+    /// with `/` separators: Rust `#[path = "x.rs"] mod x;`. `None` elsewhere,
+    /// where the file follows from the module path.
+    pub file: Option<String>,
 }
 
 impl ImportPath {
@@ -184,6 +188,7 @@ impl ImportPath {
             alias: None,
             minimum_segments: 0,
             item: None,
+            file: None,
         }
     }
 

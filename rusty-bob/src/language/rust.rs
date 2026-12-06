@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use tree_sitter::Node;
 
 use super::complexity::{
@@ -7,6 +9,7 @@ use super::typing::{Annotation, Slot, TypingRules, contains, contains_named, par
 use super::{node_text, split_path, type_identifiers_below};
 use crate::analysis::{FileAnalysis, Import, ImportPath, TypeUsage};
 use crate::dependency::DependencyKind;
+use crate::resolution::{join, normalize, parent_directory};
 
 pub(super) fn analyze(root: Node, source_code: &[u8], analysis: &mut FileAnalysis) {
     // Inline modules (`mod tests { … }`) change what `self` and `super` mean,
@@ -58,12 +61,18 @@ pub(super) fn analyze(root: Node, source_code: &[u8], analysis: &mut FileAnalysi
                         inline_modules.push(path);
                         push_children_reversed(body, inline_modules.len() - 1, &mut pending);
                     }
-                    // `mod a;` declares the child module file `a.rs` or `a/mod.rs`.
+                    // `mod a;` declares the child module file `a.rs` or `a/mod.rs`,
+                    // unless `#[path = "…"]` names another.
                     None => analysis.imports.push(Import {
-                        paths: vec![ImportPath::absolute(relative_to_file(
-                            vec!["self".to_owned(), name.clone()],
-                            &inline_modules[module],
-                        ))],
+                        paths: vec![ImportPath {
+                            file: path_attribute(node, source_code).and_then(|written| {
+                                module_file(&analysis.path, &inline_modules[module], &written)
+                            }),
+                            ..ImportPath::absolute(relative_to_file(
+                                vec!["self".to_owned(), name.clone()],
+                                &inline_modules[module],
+                            ))
+                        }],
                         text: name,
                         kind: DependencyKind::ModuleDeclaration,
                     }),
@@ -104,6 +113,111 @@ pub(super) fn analyze(root: Node, source_code: &[u8], analysis: &mut FileAnalysi
                     analysis.declarations.push(node_text(name, source_code));
                 }
                 push_children_reversed(node, module, &mut pending);
+            }
+        }
+    }
+    qualify_names_in_scope(root, source_code, &mut analysis.imports);
+}
+
+/// The value of a `#[path = "…"]` attribute on `item`, among the attributes just before it.
+fn path_attribute(item: Node, source_code: &[u8]) -> Option<String> {
+    let mut sibling = item.prev_named_sibling();
+    while let Some(node) = sibling {
+        match node.kind() {
+            "attribute_item" => {
+                let attribute = node
+                    .named_child(0)
+                    .filter(|attribute| attribute.kind() == "attribute");
+                if let Some(attribute) = attribute
+                    && attribute
+                        .named_child(0)
+                        .is_some_and(|name| node_text(name, source_code) == "path")
+                    && let Some(value) = attribute.child_by_field_name("value")
+                {
+                    let text = node_text(value, source_code);
+                    return Some(text.trim_matches('"').to_owned());
+                }
+            }
+            "line_comment" | "block_comment" => {}
+            _ => return None,
+        }
+        sibling = node.prev_named_sibling();
+    }
+    None
+}
+
+/// Where `#[path = "written"]` points from a file at `file_path`: relative to
+/// the file's directory, or inside inline modules to the directory their
+/// module files would have (under `x/` for a file `x.rs` that is not
+/// `mod.rs`, `lib.rs`, `main.rs` or `build.rs`).
+fn module_file(file_path: &str, inline_module: &[String], written: &str) -> Option<String> {
+    let directory = parent_directory(file_path);
+    let base = if inline_module.is_empty() {
+        directory.to_owned()
+    } else {
+        let file_name = &file_path[file_path.rfind('/').map_or(0, |index| index + 1)..];
+        let owns_directory = matches!(file_name, "mod.rs" | "lib.rs" | "main.rs" | "build.rs");
+        let mut base = match owns_directory {
+            true => directory.to_owned(),
+            false => file_path.trim_end_matches(".rs").to_owned(),
+        };
+        base = join(&base, inline_module.iter().map(String::as_str));
+        base
+    };
+    normalize(&join(&base, [written]))
+}
+
+/// A `use` path may start with any name in scope, not only a crate. Paths
+/// starting with an enum, type alias or inline module declared at the top
+/// of the file become `self::…`; paths starting with a name another `use` or
+/// `mod` brings in continue that path (`use crate::a::Kind; use Kind::*;` →
+/// `crate::a::Kind::*`). Names are taken as in scope anywhere in the file,
+/// whichever inline module brings them in.
+fn qualify_names_in_scope(root: Node, source_code: &[u8], imports: &mut [Import]) {
+    let mut local_items = HashSet::new();
+    let mut cursor = root.walk();
+    for item in root.named_children(&mut cursor) {
+        let names_a_scope = match item.kind() {
+            "enum_item" | "type_item" => true,
+            "mod_item" => item.child_by_field_name("body").is_some(),
+            _ => false,
+        };
+        if names_a_scope && let Some(name) = item.child_by_field_name("name") {
+            local_items.insert(node_text(name, source_code));
+        }
+    }
+    let imported: HashMap<String, Vec<String>> = imports
+        .iter()
+        .flat_map(|import| &import.paths)
+        .filter_map(|path| {
+            let name = path.local_name()?;
+            (path.segments.first().map(String::as_str) != Some(name))
+                .then(|| (name.to_owned(), path.segments.clone()))
+        })
+        .collect();
+    let is_keyword = |segment: &str| matches!(segment, "crate" | "self" | "super");
+    for import in imports
+        .iter_mut()
+        .filter(|import| import.kind != DependencyKind::ModuleDeclaration)
+    {
+        for path in &mut import.paths {
+            // Bounded: `use a::b as c; use c::d as b;` would otherwise go round.
+            for _ in 0..8 {
+                let Some(first) = path.segments.first().filter(|first| !is_keyword(first)) else {
+                    break;
+                };
+                if local_items.contains(first) {
+                    path.segments.insert(0, "self".to_owned());
+                    break;
+                }
+                let Some(continued) = imported.get(first) else {
+                    break;
+                };
+                path.segments = continued
+                    .iter()
+                    .chain(path.segments.iter().skip(1))
+                    .cloned()
+                    .collect();
             }
         }
     }
@@ -458,6 +572,67 @@ mod tests {
         assert_eq!(
             analysis.imports[1].paths,
             [ImportPath::absolute(segments("std::fmt"))]
+        );
+    }
+
+    #[test]
+    fn paths_starting_with_a_name_in_scope_are_qualified() {
+        let analysis = analyze(
+            "use crate::analysis::Weakness;\nuse std::collections;\nuse Weakness::{Dynamic, Missing};\nuse collections::HashMap;\nuse Progress::*;\nuse user_interface::AppWindow;\nuse serde::Serialize;\nenum Progress { Done }\nmod user_interface { pub struct AppWindow; }\nfn serde() {}\nmod tests { use super::*; use Kind::A; use crate::kinds::Kind; }",
+        );
+        let paths: Vec<String> = analysis
+            .imports
+            .iter()
+            .flat_map(|import| &import.paths)
+            .map(|path| path.segments.join("::"))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "crate::analysis::Weakness",
+                "std::collections",
+                "crate::analysis::Weakness::Dynamic",
+                "crate::analysis::Weakness::Missing",
+                "std::collections::HashMap",
+                "self::Progress",
+                "self::user_interface::AppWindow",
+                // A function is not a path prefix: `serde` stays the crate.
+                "serde::Serialize",
+                "self",
+                // Brought in later, and inside an inline module, still in scope.
+                "crate::kinds::Kind::A",
+                "crate::kinds::Kind",
+            ]
+        );
+        // The statement keeps its text as written.
+        assert_eq!(analysis.imports[2].text, "Weakness::{Dynamic, Missing}");
+    }
+
+    #[test]
+    fn path_attributes_name_the_module_file() {
+        let files = |path: &str, source_code: &str| -> Vec<Option<String>> {
+            analyze_file(Language::Rust, source_code.as_bytes(), path)
+                .imports
+                .into_iter()
+                .map(|import| import.paths[0].file.clone())
+                .collect()
+        };
+        assert_eq!(
+            files(
+                "build.rs",
+                "#[path = \"src/string_names.rs\"]\nmod string_names;\nmod plain;\n#[cfg(test)]\n// why\n#[path = \"../outside.rs\"]\nmod outside;"
+            ),
+            [Some("src/string_names.rs".to_owned()), None, None]
+        );
+        assert_eq!(
+            files(
+                "src/a.rs",
+                "#[path = \"other.rs\"] mod b;\nmod inline { #[path = \"c.rs\"] mod c; }"
+            ),
+            [
+                Some("src/other.rs".to_owned()),
+                Some("src/a/inline/c.rs".to_owned())
+            ]
         );
     }
 

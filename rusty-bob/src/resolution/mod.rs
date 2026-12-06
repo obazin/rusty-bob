@@ -193,7 +193,7 @@ pub(crate) fn parent_directory(path: &str) -> &str {
 }
 
 /// `directory` joined with `segments`, `/`-separated; the root is `""`.
-fn join<'a>(directory: &str, segments: impl IntoIterator<Item = &'a str>) -> String {
+pub(crate) fn join<'a>(directory: &str, segments: impl IntoIterator<Item = &'a str>) -> String {
     let mut joined = directory.to_owned();
     for segment in segments {
         if !joined.is_empty() {
@@ -205,7 +205,7 @@ fn join<'a>(directory: &str, segments: impl IntoIterator<Item = &'a str>) -> Str
 }
 
 /// Resolves `.` and `..` segments; `None` if the path climbs above the root.
-fn normalize(path: &str) -> Option<String> {
+pub(crate) fn normalize(path: &str) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('/') {
         match part {

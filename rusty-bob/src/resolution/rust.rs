@@ -6,16 +6,21 @@
 //! name from `Cargo.toml`, else by the directory name with `-` turned into `_`.
 //! Its `tests/`, `examples/`, `benches/` and `src/bin/` are shared trees whose
 //! top-level files are crate roots of their own (`tests/api.rs` declaring
-//! `mod common;` reaches `tests/common/mod.rs`). Inline `mod x { … }` blocks
-//! are not modules here: their contents belong to the enclosing file.
+//! `mod common;` reaches `tests/common/mod.rs`). Files the manifest names as
+//! targets (`[lib] path`, `[[bin]] path`, …) and build scripts are crate roots
+//! too, with the modules their `mod` declarations lead to; `#[path = "…"]`
+//! attributes are followed. Inline `mod x { … }` blocks are not modules here:
+//! their contents belong to the enclosing file.
 
 use std::collections::{HashMap, HashSet};
 
 use super::cargo::CargoPackage;
 use super::{PathResolution, join, parent_directory};
 use crate::analysis::{FileAnalysis, ImportPath, Language, TypeUsage};
+use crate::dependency::DependencyKind;
 
 pub(super) struct RustResolver<'a> {
+    known: &'a HashSet<&'a str>,
     /// Crate name → index of its library module tree.
     crate_names: HashMap<String, usize>,
     /// `(module tree, module path)` → file. A library tree's root has the empty path.
@@ -165,6 +170,36 @@ impl<'a> RustResolver<'a> {
             file_modules.insert(file, (tree_index, components));
         }
 
+        let mut tree_count = trees.len();
+        for package in packages {
+            let library = package.library_root.iter().map(|root| (root, true));
+            let others = package.crate_roots.iter().map(|root| (root, false));
+            for (root, is_library) in library.chain(others) {
+                let Some(&file) = known.get(root.as_str()) else {
+                    continue;
+                };
+                // Already the root of a crate of the standard layout.
+                if file_modules
+                    .get(file)
+                    .is_some_and(|(_, module_path)| module_path.is_empty())
+                {
+                    continue;
+                }
+                modules.insert((tree_count, Vec::new()), file);
+                file_modules.insert(file, (tree_count, Vec::new()));
+                if is_library {
+                    crate_names.insert(package.crate_name.clone(), tree_count);
+                }
+                tree_count += 1;
+            }
+        }
+        let rust_analyses: HashMap<&str, &FileAnalysis> = analyses
+            .iter()
+            .filter(|analysis| analysis.language == Language::Rust)
+            .map(|analysis| (analysis.path.as_str(), analysis))
+            .collect();
+        follow_module_declarations(known, &rust_analyses, &mut modules, &mut file_modules);
+
         let declarations = analyses
             .iter()
             .filter(|analysis| analysis.language == Language::Rust)
@@ -177,6 +212,7 @@ impl<'a> RustResolver<'a> {
             .collect();
 
         Self {
+            known,
             crate_names,
             modules,
             file_modules,
@@ -196,6 +232,12 @@ impl<'a> RustResolver<'a> {
         file: &FileAnalysis,
         path: &ImportPath,
     ) -> (PathResolution, Option<String>) {
+        if let Some(declared) = &path.file {
+            return match self.known.contains(declared.as_str()) {
+                true => (PathResolution::Files(vec![declared.clone()]), None),
+                false => (PathResolution::Unresolved, None),
+            };
+        }
         match self.resolve_path(&file.path, &path.segments) {
             Target::Module(target) => (
                 PathResolution::Files(vec![target.file.to_owned()]),
@@ -318,6 +360,76 @@ impl<'a> RustResolver<'a> {
             .get(file)
             .is_some_and(|declared| declared.contains(type_name))
     }
+}
+
+/// Adds the module files that `mod` declarations lead to and the directory
+/// layout did not place: the children of crate roots outside the standard
+/// layout, and `#[path = "…"]` modules, which win over the layout.
+fn follow_module_declarations<'a>(
+    known: &'a HashSet<&'a str>,
+    analyses: &HashMap<&str, &FileAnalysis>,
+    modules: &mut HashMap<(usize, Vec<String>), &'a str>,
+    file_modules: &mut HashMap<&'a str, (usize, Vec<String>)>,
+) {
+    let mut pending: Vec<&'a str> = file_modules.keys().copied().collect();
+    pending.sort_unstable();
+    while let Some(file) = pending.pop() {
+        let (Some(analysis), Some((tree, module_path))) =
+            (analyses.get(file), file_modules.get(file).cloned())
+        else {
+            continue;
+        };
+        let declarations = analysis
+            .imports
+            .iter()
+            .filter(|import| import.kind == DependencyKind::ModuleDeclaration)
+            .flat_map(|import| &import.paths);
+        for path in declarations {
+            // `["self", inline modules…, name]`.
+            let Some(("self", relative)) = path
+                .segments
+                .split_first()
+                .map(|(first, rest)| (first.as_str(), rest))
+            else {
+                continue;
+            };
+            let mut child_path = module_path.clone();
+            child_path.extend_from_slice(relative);
+            let child = match &path.file {
+                Some(declared) => known.get(declared.as_str()).copied(),
+                None if modules.contains_key(&(tree, child_path.clone())) => continue,
+                None => default_module_file(known, file, module_path.is_empty(), relative),
+            };
+            let Some(child) = child else {
+                continue;
+            };
+            modules.insert((tree, child_path.clone()), child);
+            if !file_modules.contains_key(child) {
+                file_modules.insert(child, (tree, child_path));
+                pending.push(child);
+            }
+        }
+    }
+}
+
+/// The file of `mod name;` declared in `file` (inside inline modules, if
+/// `relative` holds more than the name): next to a crate root or `mod.rs`,
+/// else in the directory named after the file.
+fn default_module_file<'a>(
+    known: &'a HashSet<&'a str>,
+    file: &str,
+    is_crate_root: bool,
+    relative: &[String],
+) -> Option<&'a str> {
+    let base = if is_crate_root || file == "mod.rs" || file.ends_with("/mod.rs") {
+        parent_directory(file)
+    } else {
+        file.trim_end_matches(".rs")
+    };
+    let module = join(base, relative.iter().map(String::as_str));
+    [format!("{module}.rs"), join(&module, ["mod.rs"])]
+        .iter()
+        .find_map(|candidate| known.get(candidate.as_str()).copied())
 }
 
 #[cfg(test)]
@@ -460,6 +572,8 @@ mod tests {
         let package = CargoPackage {
             directory: String::new(),
             crate_name: "millennium".to_owned(),
+            library_root: None,
+            crate_roots: Vec::new(),
         };
         let resolved = resolve_all(&tree, &[package]);
         let imports = |path: &str| {
@@ -495,6 +609,68 @@ mod tests {
             .expect("analysed")
             .1;
         assert_eq!(cli[0], PathResolution::External("millennium".to_owned()));
+    }
+
+    #[test]
+    fn manifest_targets_build_scripts_and_path_attributes() {
+        let tree = [
+            // A rustlings-like exercise: a `[[bin]]` outside the standard layout.
+            (
+                "exercises/iterators5.rs",
+                "mod helpers;\nenum Progress { Done }\nmod tests { use super::*; use Progress::*; }",
+            ),
+            ("exercises/helpers.rs", "mod deeper;"),
+            ("exercises/helpers/deeper.rs", ""),
+            // A build script sharing a source file through `#[path]`.
+            (
+                "build.rs",
+                "#[path = \"src/string_names.rs\"]\nmod string_names;\nuse string_names::property_name;",
+            ),
+            ("core/lib.rs", "pub mod string_names;\npub mod board;"),
+            ("core/string_names.rs", ""),
+            ("core/board.rs", ""),
+            ("src/string_names.rs", "pub fn property_name() {}"),
+            (
+                "src/main.rs",
+                "use kit::board;\nmod user_interface { }\nuse user_interface::AppWindow;",
+            ),
+        ];
+        let package = CargoPackage {
+            directory: String::new(),
+            crate_name: "kit".to_owned(),
+            library_root: Some("core/lib.rs".to_owned()),
+            crate_roots: vec!["build.rs".to_owned(), "exercises/iterators5.rs".to_owned()],
+        };
+        let resolved = resolve_all(&tree, &[package]);
+        let imports = |path: &str| {
+            resolved
+                .iter()
+                .find(|(file, _)| file == path)
+                .map(|(_, imports)| imports.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            imports("exercises/iterators5.rs"),
+            [
+                files("exercises/helpers.rs"),
+                // `super::*` and `Progress::*` in `mod tests`: the file itself.
+                files("exercises/iterators5.rs"),
+                files("exercises/iterators5.rs"),
+            ]
+        );
+        assert_eq!(
+            imports("exercises/helpers.rs"),
+            [files("exercises/helpers/deeper.rs")]
+        );
+        assert_eq!(
+            imports("build.rs"),
+            [files("src/string_names.rs"), files("src/string_names.rs")]
+        );
+        // `[lib] path` gives the crate its root; an inline module is not a crate.
+        assert_eq!(
+            imports("src/main.rs"),
+            [files("core/board.rs"), files("src/main.rs")]
+        );
     }
 
     #[test]
