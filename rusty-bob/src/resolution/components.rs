@@ -72,8 +72,8 @@ fn target(
     let mut segments = usage.name.split('.');
     let first = segments.next().unwrap_or_default();
     let member = segments.next();
-    if let Some(path) = binding(analysis, first) {
-        return match resolve(analysis, path) {
+    if let Some((kind, path)) = binding(analysis, first) {
+        return match resolve(analysis, kind, path) {
             (PathResolution::Files(files), item) => {
                 let Some(file) = files.into_iter().next() else {
                     return ComponentTarget::Unresolved;
@@ -117,14 +117,14 @@ fn target(
 
 /// The import binding `name` in the file. Side-effect imports and bare
 /// `require()` calls bind nothing; re-exports do not bind in the file.
-fn binding<'a>(analysis: &'a FileAnalysis, name: &str) -> Option<&'a ImportPath> {
+fn binding<'a>(analysis: &'a FileAnalysis, name: &str) -> Option<(DependencyKind, &'a ImportPath)> {
     analysis
         .imports
         .iter()
         .filter(|import| import.kind != DependencyKind::ReExport)
-        .flat_map(|import| &import.paths)
-        .filter(|path| path.item.is_some() || path.alias.is_some())
-        .find(|path| path.local_name() == Some(name))
+        .flat_map(|import| import.paths.iter().map(|path| (import.kind, path)))
+        .filter(|(_, path)| path.item.is_some() || path.alias.is_some())
+        .find(|(_, path)| path.local_name() == Some(name))
 }
 
 /// The name a package gives a component: `import { Link as RouterLink }`

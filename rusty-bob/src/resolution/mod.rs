@@ -10,6 +10,7 @@
 mod aliases;
 mod cargo;
 mod components;
+mod html;
 mod java;
 mod javascript;
 mod node_package;
@@ -110,14 +111,22 @@ pub fn resolve_dependencies(
     let javascript =
         javascript::JavaScriptResolver::new(&known, &path_aliases, &options.node_packages);
     let rust = rust::RustResolver::new(&known, analyses, &options.cargo_packages);
+    let html = html::HtmlResolver::new(&known);
 
-    let resolve_path = |analysis: &FileAnalysis, path: &ImportPath| match analysis.language {
-        Language::Python => python.resolve_with_item(analysis, path),
-        Language::Java => (java.resolve(path), None),
-        Language::JavaScript | Language::TypeScript | Language::Tsx | Language::Svelte => {
-            javascript.resolve_with_item(analysis, path)
+    let resolve_path = |analysis: &FileAnalysis, kind: DependencyKind, path: &ImportPath| {
+        match analysis.language {
+            Language::Python => python.resolve_with_item(analysis, path),
+            Language::Java => (java.resolve(path), None),
+            Language::JavaScript | Language::TypeScript | Language::Tsx | Language::Svelte => {
+                javascript.resolve_with_item(analysis, path)
+            }
+            // Inline scripts import like JavaScript files.
+            Language::Html if kind == DependencyKind::Reference => {
+                (html.resolve(analysis, path), None)
+            }
+            Language::Html => javascript.resolve_with_item(analysis, path),
+            Language::Rust => rust.resolve_with_item(analysis, path),
         }
-        Language::Rust => rust.resolve_with_item(analysis, path),
     };
     let follower = re_exports::ReExportFollower::new(analyses, &resolve_path);
     // Moves a target through re-exports to the file defining `item`.
@@ -135,7 +144,8 @@ pub fn resolve_dependencies(
         | Language::JavaScript
         | Language::TypeScript
         | Language::Tsx
-        | Language::Svelte => None,
+        | Language::Svelte
+        | Language::Html => None,
     };
 
     let mut resolution = Resolution::default();
@@ -155,7 +165,7 @@ pub fn resolve_dependencies(
             let mut packages = BTreeSet::new();
             let mut unresolved = false;
             for path in &import.paths {
-                match resolve_path(analysis, path) {
+                match resolve_path(analysis, import.kind, path) {
                     (PathResolution::Files(targets), item) => {
                         for target in targets {
                             let followed = follow(target, item.as_deref());

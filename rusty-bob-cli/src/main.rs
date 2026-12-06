@@ -130,7 +130,7 @@ enum Command {
     /// signature typing, before resolution.
     Analyses { directory: PathBuf },
     /// File-to-file dependencies of Java, JavaScript, TypeScript, Python,
-    /// Rust and Svelte files, with external and unresolved imports.
+    /// Rust, Svelte and HTML files, with external and unresolved imports.
     Dependencies { directory: PathBuf },
     /// Rank files by incoming/outgoing dependencies, with statistics, tightly
     /// coupled groups and external packages, rank functions and files by

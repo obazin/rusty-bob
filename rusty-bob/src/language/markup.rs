@@ -1,4 +1,9 @@
-//! Rules shared by the markup languages: which tags name components.
+//! Rules shared by the markup languages: which tags name components, what
+//! a `<script>` holds, which elements are drawings.
+
+use tree_sitter::Node;
+
+use super::node_text;
 
 /// Whether a tag names a component rather than an HTML element: a
 /// capitalized name (`Card`) or a dotted path (`Icons.Close`, `item.icon`).
@@ -8,6 +13,90 @@ pub(super) fn is_component_name(name: &str) -> bool {
         return false;
     }
     name.contains('.') || name.starts_with(char::is_uppercase)
+}
+
+/// The attributes of a `<script>` tag that say what it holds.
+#[derive(Default)]
+pub(super) struct ScriptAttributes {
+    /// `lang`, lowercased.
+    pub(super) language: Option<String>,
+    /// `type`, lowercased.
+    pub(super) mime_type: Option<String>,
+    /// Whether it has a `src`.
+    pub(super) source: bool,
+}
+
+impl ScriptAttributes {
+    /// Those of a parsed start tag (Svelte and HTML grammars).
+    pub(super) fn of_tag(start_tag: Node, source_code: &[u8]) -> Self {
+        let mut attributes = Self::default();
+        for (name, value) in tag_attributes(start_tag, source_code) {
+            let value = value.map(|value| value.to_ascii_lowercase());
+            match name.as_str() {
+                "lang" => attributes.language = value,
+                "type" => attributes.mime_type = value,
+                "src" => attributes.source = true,
+                _ => {}
+            }
+        }
+        attributes
+    }
+
+    /// Inline JavaScript or TypeScript, not `<script src>` nor data such as
+    /// `type="application/ld+json"` or `type="importmap"`.
+    pub(super) fn holds_code(&self) -> bool {
+        !self.source
+            && self.mime_type.as_deref().is_none_or(|mime_type| {
+                matches!(
+                    mime_type,
+                    "module"
+                        | "text/javascript"
+                        | "application/javascript"
+                        | "text/typescript"
+                        | "application/typescript"
+                )
+            })
+    }
+
+    pub(super) fn is_typescript(&self) -> bool {
+        matches!(self.language.as_deref(), Some("ts" | "typescript"))
+            || matches!(
+                self.mime_type.as_deref(),
+                Some("text/typescript" | "application/typescript")
+            )
+    }
+}
+
+/// The attributes of a parsed start tag (Svelte and HTML grammars): names
+/// lowercased, values as written without quotes; `None` for a bare attribute.
+pub(super) fn tag_attributes(start_tag: Node, source_code: &[u8]) -> Vec<(String, Option<String>)> {
+    let mut cursor = start_tag.walk();
+    start_tag
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() == "attribute")
+        .filter_map(|attribute| {
+            let mut cursor = attribute.walk();
+            let mut name = None;
+            let mut value = None;
+            for part in attribute.named_children(&mut cursor) {
+                match part.kind() {
+                    "attribute_name" => {
+                        name = Some(node_text(part, source_code).to_ascii_lowercase())
+                    }
+                    "attribute_value" => value = Some(node_text(part, source_code)),
+                    "quoted_attribute_value" => {
+                        value = Some(
+                            part.named_child(0)
+                                .map(|inner| node_text(inner, source_code))
+                                .unwrap_or_default(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            Some((name?, value))
+        })
+        .collect()
 }
 
 /// Whether an element is an SVG shape or group. Inside an `<svg>` (a leaf

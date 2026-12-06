@@ -19,6 +19,7 @@
     from_import: "from import",
     require: "require",
     dynamic_import: "dynamic import",
+    reference: "reference",
     use: "use",
     re_export: "re-export",
     module_declaration: "mod",

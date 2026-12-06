@@ -19,6 +19,8 @@ pub enum Language {
     Tsx,
     /// Svelte components, analysed through their `<script>` blocks.
     Svelte,
+    /// HTML pages: the files they reference and their inline scripts.
+    Html,
     Python,
     Rust,
 }
@@ -32,6 +34,7 @@ impl Language {
             "ts" | "mts" | "cts" => Some(Self::TypeScript),
             "tsx" => Some(Self::Tsx),
             "svelte" => Some(Self::Svelte),
+            "html" | "htm" => Some(Self::Html),
             "py" => Some(Self::Python),
             "rs" => Some(Self::Rust),
             _ => None,

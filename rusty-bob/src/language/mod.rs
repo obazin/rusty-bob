@@ -2,6 +2,7 @@
 
 mod complexity;
 mod duplication;
+mod html;
 mod java;
 mod javascript;
 mod jsx;
@@ -71,6 +72,10 @@ pub fn analyze_file(language: Language, source_code: &[u8], path: &str) -> FileA
         Language::Tsx => (Syntax::Tsx, Vec::new()),
         Language::Python => (Syntax::Python, Vec::new()),
         Language::Rust => (Syntax::Rust, Vec::new()),
+        Language::Html => {
+            html::analyze(source_code, &mut analysis);
+            return analysis;
+        }
         Language::Svelte => {
             // Importing a component takes its default export.
             analysis.declarations.push("default".to_owned());

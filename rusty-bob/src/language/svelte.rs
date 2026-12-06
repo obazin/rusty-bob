@@ -11,7 +11,9 @@ use std::collections::HashSet;
 use tree_sitter::{Node, Parser, Point, Range, Tree};
 
 use super::duplication::{self, DYNAMIC_ATTRIBUTE, MarkupRules, Role};
-use super::markup::{file_stem, identifiers_in, is_component_name, is_drawing_shape};
+use super::markup::{
+    ScriptAttributes, file_stem, identifiers_in, is_component_name, is_drawing_shape,
+};
 use super::node_text;
 use crate::analysis::{ComponentDefinition, ComponentUsage, FileAnalysis};
 
@@ -359,7 +361,7 @@ fn parsed_scripts(document: Node, source_code: &[u8]) -> Scripts {
         let attributes = children
             .iter()
             .find(|child| child.kind() == "start_tag")
-            .map(|start_tag| parsed_attributes(*start_tag, source_code))
+            .map(|start_tag| ScriptAttributes::of_tag(*start_tag, source_code))
             .unwrap_or_default();
         let content = children
             .iter()
@@ -372,42 +374,6 @@ fn parsed_scripts(document: Node, source_code: &[u8]) -> Scripts {
         }
     }
     scripts
-}
-
-/// The attributes of a parsed `<script>` start tag that say what it holds.
-fn parsed_attributes(start_tag: Node, source_code: &[u8]) -> Attributes {
-    let text = |node: Node| String::from_utf8_lossy(&source_code[node.byte_range()]).into_owned();
-    let mut attributes = Attributes::default();
-    let mut cursor = start_tag.walk();
-    for attribute in start_tag
-        .named_children(&mut cursor)
-        .filter(|child| child.kind() == "attribute")
-    {
-        let mut cursor = attribute.walk();
-        let mut name = None;
-        let mut value = None;
-        for part in attribute.named_children(&mut cursor) {
-            match part.kind() {
-                "attribute_name" => name = Some(text(part).to_ascii_lowercase()),
-                "attribute_value" => value = Some(text(part).to_ascii_lowercase()),
-                "quoted_attribute_value" => {
-                    value = Some(
-                        part.named_child(0)
-                            .map(|inner| text(inner).to_ascii_lowercase())
-                            .unwrap_or_default(),
-                    );
-                }
-                _ => {}
-            }
-        }
-        match name.as_deref() {
-            Some("lang") => attributes.language = value,
-            Some("type") => attributes.mime_type = value,
-            Some("src") => attributes.source = true,
-            _ => {}
-        }
-    }
-    attributes
 }
 
 /// The byte scanner: `<script>` blocks outside comments, styles and `<svelte:head>`.
@@ -448,42 +414,8 @@ fn scanned_scripts(source_code: &[u8]) -> Scripts {
     scripts
 }
 
-/// The attributes of a `<script>` tag that say what it holds.
-#[derive(Default)]
-struct Attributes {
-    language: Option<String>,
-    mime_type: Option<String>,
-    source: bool,
-}
-
-impl Attributes {
-    /// Inline JavaScript or TypeScript, not `<script src>` nor data such as
-    /// `type="application/ld+json"`.
-    fn holds_code(&self) -> bool {
-        !self.source
-            && self.mime_type.as_deref().is_none_or(|mime_type| {
-                matches!(
-                    mime_type,
-                    "module"
-                        | "text/javascript"
-                        | "application/javascript"
-                        | "text/typescript"
-                        | "application/typescript"
-                )
-            })
-    }
-
-    fn is_typescript(&self) -> bool {
-        matches!(self.language.as_deref(), Some("ts" | "typescript"))
-            || matches!(
-                self.mime_type.as_deref(),
-                Some("text/typescript" | "application/typescript")
-            )
-    }
-}
-
 struct OpeningTag {
-    attributes: Attributes,
+    attributes: ScriptAttributes,
     self_closing: bool,
     /// Just past the closing `>`.
     end: usize,
@@ -491,7 +423,7 @@ struct OpeningTag {
 
 /// Reads the attributes of a tag from just after its name to its `>`.
 fn opening_tag(source_code: &[u8], mut position: usize) -> OpeningTag {
-    let mut attributes = Attributes::default();
+    let mut attributes = ScriptAttributes::default();
     loop {
         while source_code
             .get(position)

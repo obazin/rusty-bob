@@ -37,6 +37,8 @@ pub enum DependencyKind {
     Require,
     /// JavaScript/TypeScript `import('a')`: the module is loaded on demand.
     DynamicImport,
+    /// HTML `<script src>`, `<link href>`, `<img src>`…: a file the page loads.
+    Reference,
     /// Rust `use a::b;`.
     Use,
     /// JavaScript/TypeScript `export … from './a'`, Rust `pub use a::b;`.

@@ -9,9 +9,10 @@ use super::PathResolution;
 use crate::analysis::{FileAnalysis, ImportPath, Language};
 use crate::dependency::DependencyKind;
 
-/// Resolves an import path from a file: the target and the item it names there.
+/// Resolves an import path of the given kind from a file: the target and
+/// the item it names there.
 pub(super) type ResolvePath<'a> =
-    dyn Fn(&FileAnalysis, &ImportPath) -> (PathResolution, Option<String>) + 'a;
+    dyn Fn(&FileAnalysis, DependencyKind, &ImportPath) -> (PathResolution, Option<String>) + 'a;
 
 pub(super) struct ReExportFollower<'a> {
     analyses: HashMap<&'a str, &'a FileAnalysis>,
@@ -78,12 +79,12 @@ impl<'a> ReExportFollower<'a> {
         if declares(analysis, item) {
             return None;
         }
-        let re_exports: Vec<&ImportPath> = re_export_paths(analysis).collect();
-        if let Some(path) = re_exports
+        let re_exports: Vec<(DependencyKind, &ImportPath)> = re_export_paths(analysis).collect();
+        if let Some((kind, path)) = re_exports
             .iter()
-            .find(|path| path.local_name() == Some(item))
+            .find(|(_, path)| path.local_name() == Some(item))
         {
-            return match (self.resolve)(analysis, path) {
+            return match (self.resolve)(analysis, *kind, path) {
                 (PathResolution::Files(files), next_item) => {
                     files.into_iter().next().map(|file| Step {
                         file,
@@ -95,8 +96,8 @@ impl<'a> ReExportFollower<'a> {
         }
         re_exports
             .iter()
-            .filter(|path| path.wildcard)
-            .find_map(|path| match (self.resolve)(analysis, path) {
+            .filter(|(_, path)| path.wildcard)
+            .find_map(|(kind, path)| match (self.resolve)(analysis, *kind, path) {
                 (PathResolution::Files(files), _) => files
                     .into_iter()
                     .find(|candidate| self.provides(candidate, item, &mut HashSet::new())),
@@ -120,21 +121,22 @@ impl<'a> ReExportFollower<'a> {
         if declares(analysis, item) {
             return true;
         }
-        let re_exports: Vec<&ImportPath> = re_export_paths(analysis).collect();
+        let re_exports: Vec<(DependencyKind, &ImportPath)> = re_export_paths(analysis).collect();
         if re_exports
             .iter()
-            .any(|path| path.local_name() == Some(item))
+            .any(|(_, path)| path.local_name() == Some(item))
         {
             return true;
         }
-        re_exports.iter().filter(|path| path.wildcard).any(|path| {
-            match (self.resolve)(analysis, path) {
+        re_exports
+            .iter()
+            .filter(|(_, path)| path.wildcard)
+            .any(|(kind, path)| match (self.resolve)(analysis, *kind, path) {
                 (PathResolution::Files(files), _) => files
                     .iter()
                     .any(|candidate| self.provides(candidate, item, visited)),
                 _ => false,
-            }
-        })
+            })
     }
 }
 
@@ -145,13 +147,13 @@ fn declares(analysis: &FileAnalysis, item: &str) -> bool {
         .any(|declaration| declaration == item)
 }
 
-/// The import paths through which a file passes names on. Python has no
-/// export syntax: any name a module imports can be imported from it.
-fn re_export_paths(analysis: &FileAnalysis) -> impl Iterator<Item = &ImportPath> {
+/// The import paths through which a file passes names on, with their kind.
+/// Python has no export syntax: any name a module imports can be imported from it.
+fn re_export_paths(analysis: &FileAnalysis) -> impl Iterator<Item = (DependencyKind, &ImportPath)> {
     let python = analysis.language == Language::Python;
     analysis
         .imports
         .iter()
         .filter(move |import| python || import.kind == DependencyKind::ReExport)
-        .flat_map(|import| &import.paths)
+        .flat_map(|import| import.paths.iter().map(|path| (import.kind, path)))
 }
