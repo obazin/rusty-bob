@@ -229,6 +229,7 @@ fn main() -> Result<()> {
             report.components.single_use.truncate(top);
             report.components.unrendered.truncate(top);
             report.components.external.truncate(top);
+            report.duplication.groups.truncate(top);
             print_json(&report)
         }
         Command::Graph { directory, seed } => print_json(&dependency_graph(

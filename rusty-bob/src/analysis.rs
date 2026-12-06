@@ -74,6 +74,26 @@ pub struct FileAnalysis {
     /// React-style components of JavaScript and TypeScript files.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<ComponentDefinition>,
+    /// Markup subtrees large enough to be worth factoring out, to find
+    /// repeated blocks; a parent comes before its children. Left out of the
+    /// serialized analysis: hashes mean nothing to a reader.
+    #[serde(skip)]
+    pub fingerprints: Vec<Fingerprint>,
+}
+
+/// A markup subtree, hashed so that copies of it can be found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fingerprint {
+    /// Tags, attribute names and nesting: copies differing only in texts,
+    /// attribute values and expressions share it.
+    pub structure: u64,
+    /// The text without whitespace.
+    pub exact: u64,
+    pub line: usize,
+    pub end_line: usize,
+    pub element_count: usize,
+    /// The index, in the same file's fingerprints, of the nearest enclosing subtree.
+    pub parent: Option<usize>,
 }
 
 /// A component rendered in markup: a JSX element or Svelte tag naming a

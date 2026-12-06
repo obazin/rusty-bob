@@ -11,6 +11,7 @@ use crate::analysis::FileAnalysis;
 use crate::complexity_report::{ComplexityReport, complexity_report};
 use crate::component_report::{ComponentReport, component_report};
 use crate::dependency::Dependency;
+use crate::duplication_report::{DuplicationReport, duplication_report};
 use crate::graph::Interner;
 use crate::resolution::{Resolution, UnresolvedImport};
 use crate::statistics::Statistics;
@@ -32,6 +33,7 @@ pub struct Report {
     pub complexity: ComplexityReport,
     pub typing: TypingReport,
     pub components: ComponentReport,
+    pub duplication: DuplicationReport,
 }
 
 /// Files caught in dependency cycles with each other: none can be understood,
@@ -108,6 +110,7 @@ pub fn create_report(resolution: &Resolution, analyses: &[FileAnalysis]) -> Repo
         complexity: complexity_report(analyses),
         typing: typing_report(resolution, analyses),
         components: component_report(resolution, analyses),
+        duplication: duplication_report(analyses),
     }
 }
 

@@ -10,7 +10,8 @@ use std::collections::HashSet;
 
 use tree_sitter::{Node, Parser, Point, Range, Tree};
 
-use super::markup::{file_stem, identifiers_in, is_component_name};
+use super::duplication::{self, DYNAMIC_ATTRIBUTE, MarkupRules, Role};
+use super::markup::{file_stem, identifiers_in, is_component_name, is_drawing_shape};
 use super::node_text;
 use crate::analysis::{ComponentDefinition, ComponentUsage, FileAnalysis};
 
@@ -69,6 +70,8 @@ pub(super) fn analyze_markup(
         exports: vec!["default".to_owned()],
     });
     if let Some(markup) = &component.markup {
+        analysis.fingerprints =
+            duplication::fingerprints(markup.root_node(), source_code, &SvelteMarkup);
         let mut scopes = Vec::new();
         collect_usages(
             markup.root_node(),
@@ -76,6 +79,84 @@ pub(super) fn analyze_markup(
             &mut scopes,
             &mut analysis.component_usages,
         );
+    }
+}
+
+/// The component's markup: elements, and blocks whose content is markup.
+struct SvelteMarkup;
+
+impl MarkupRules for SvelteMarkup {
+    fn role<'tree>(&self, node: Node<'tree>, source_code: &[u8]) -> Role<'tree> {
+        match node.kind() {
+            "element" => {
+                let mut cursor = node.walk();
+                let children: Vec<Node> = node.named_children(&mut cursor).collect();
+                let Some(tag) = children
+                    .first()
+                    .filter(|tag| matches!(tag.kind(), "start_tag" | "self_closing_tag"))
+                else {
+                    return Role::Transparent;
+                };
+                let tag_name = tag
+                    .named_child(0)
+                    .map(|name| node_text(name, source_code))
+                    .unwrap_or_default();
+                let mut cursor = tag.walk();
+                let attributes = tag
+                    .named_children(&mut cursor)
+                    .filter(|attribute| attribute.kind() == "attribute")
+                    .filter_map(|attribute| attribute.named_child(0))
+                    .map(|name| {
+                        let name = node_text(name, source_code);
+                        // `{name}`, `{...props}`
+                        match name.starts_with('{') {
+                            true => DYNAMIC_ATTRIBUTE.to_owned(),
+                            false => name,
+                        }
+                    })
+                    .collect();
+                if is_drawing_shape(&tag_name) {
+                    return Role::Ignored;
+                }
+                // An `<svg>` is a leaf.
+                let content = if tag_name == "svg" {
+                    Vec::new()
+                } else {
+                    children[1..]
+                        .iter()
+                        .copied()
+                        .filter(|child| child.kind() != "end_tag")
+                        .collect()
+                };
+                Role::Element {
+                    tag: tag_name,
+                    attributes,
+                    content,
+                    detached: Vec::new(),
+                }
+            }
+            "if_statement" | "each_statement" | "await_statement" | "key_statement"
+            | "snippet_statement" => {
+                let label = match node.kind() {
+                    "if_statement" => "if",
+                    "each_statement" => "each",
+                    "await_statement" => "await",
+                    "key_statement" => "key",
+                    _ => "snippet",
+                };
+                let mut cursor = node.walk();
+                Role::Block {
+                    label,
+                    content: node.named_children(&mut cursor).collect(),
+                }
+            }
+            "script_element" | "style_element" | "comment" | "text" | "expression" | "html_tag"
+            | "render_tag" | "const_tag" | "debug_tag" | "svelte_raw_text" | "if_start"
+            | "else_if_start" | "else_start" | "each_start" | "await_start" | "then_start"
+            | "catch_start" | "key_start" | "snippet_start" | "if_end" | "each_end"
+            | "await_end" | "key_end" | "snippet_end" | "ERROR" => Role::Ignored,
+            _ => Role::Transparent,
+        }
     }
 }
 
@@ -547,9 +628,11 @@ fn point(source_code: &[u8], offset: usize) -> Point {
 
 #[cfg(test)]
 mod tests {
+    use super::SvelteMarkup;
     use crate::analysis::{ComponentDefinition, Language, Weakness};
     use crate::dependency::DependencyKind;
     use crate::language::analyze_file;
+    use crate::language::duplication;
 
     fn scripts(source_code: &[u8]) -> super::Scripts {
         super::parse(source_code).scripts
@@ -711,6 +794,78 @@ mod tests {
                 usage("Chosen", 6, true),
             ]
         );
+    }
+
+    /// `(structure, element_count, parent)` of every element subtree of a component.
+    fn candidates(source_code: &str) -> Vec<(u64, usize, Option<usize>)> {
+        let component = super::parse(source_code.as_bytes());
+        let markup = component.markup.expect("parsed");
+        duplication::candidates(markup.root_node(), source_code.as_bytes(), &SvelteMarkup)
+            .into_iter()
+            .map(|candidate| {
+                (
+                    candidate.structure,
+                    candidate.element_count,
+                    candidate.parent,
+                )
+            })
+            .collect()
+    }
+
+    fn structure(source_code: &str) -> u64 {
+        candidates(source_code)[0].0
+    }
+
+    #[test]
+    fn blocks_belong_to_the_enclosing_element() {
+        let counts = |source_code: &str| -> Vec<(usize, Option<usize>)> {
+            candidates(source_code)
+                .into_iter()
+                .map(|(_, count, parent)| (count, parent))
+                .collect()
+        };
+        assert_eq!(
+            counts("<div>{#if a}<p></p>{:else}<span></span>{/if}</div>"),
+            [(3, None), (1, Some(0)), (1, Some(0))]
+        );
+        assert_eq!(
+            counts("<ul>{#each items as item}<li><a></a></li>{/each}</ul>"),
+            [(3, None), (2, Some(0)), (1, Some(1))]
+        );
+        assert_ne!(
+            structure("<div>{#each items as item}<p></p>{/each}</div>"),
+            structure("<div>{#if open}<p></p>{/if}</div>")
+        );
+    }
+
+    #[test]
+    fn shorthands_and_spreads_are_one_dynamic_attribute() {
+        assert_eq!(
+            structure("<Card {name} />"),
+            structure("<Card {...props} />")
+        );
+        assert_ne!(
+            structure("<Card {name} />"),
+            structure("<Card name={name} />")
+        );
+        assert_eq!(
+            structure("<button on:click={go} class:on>Go</button>"),
+            structure("<button class:on on:click={stop}>Stop</button>")
+        );
+    }
+
+    #[test]
+    fn texts_expressions_scripts_and_drawings_are_not_markup() {
+        assert_eq!(
+            structure("<p>Hello {name} {@html raw}<!-- note --></p>"),
+            structure("<p>Bye</p>")
+        );
+        assert!(candidates("<script>let a = '<p></p>';</script><style>p {}</style>").is_empty());
+        let counts: Vec<usize> = candidates("<button><svg><path /></svg></button><g><path /></g>")
+            .into_iter()
+            .map(|(_, count, _)| count)
+            .collect();
+        assert_eq!(counts, [2, 1]);
     }
 
     #[test]

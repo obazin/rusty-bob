@@ -1,6 +1,7 @@
 //! Source code analysis, one tree-sitter grammar per language.
 
 mod complexity;
+mod duplication;
 mod java;
 mod javascript;
 mod jsx;
@@ -61,6 +62,7 @@ pub fn analyze_file(language: Language, source_code: &[u8], path: &str) -> FileA
         typing: None,
         component_usages: Vec::new(),
         components: Vec::new(),
+        fingerprints: Vec::new(),
     };
     let (syntax, included_ranges) = match language {
         Language::Java => (Syntax::Java, Vec::new()),

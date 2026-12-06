@@ -21,6 +21,7 @@ pub mod commits;
 mod complexity_report;
 mod component_report;
 mod dependency;
+mod duplication_report;
 mod graph;
 mod insights;
 mod language;
@@ -31,8 +32,8 @@ mod typing_report;
 
 pub use algorithms::{Position, simple_cycles, spring_layout, strongly_connected_components};
 pub use analysis::{
-    ComponentDefinition, ComponentUsage, EscapeHatch, FileAnalysis, FunctionMetrics, Import,
-    ImportPath, Language, TypeUsage, TypingMetrics, WeakSlot, Weakness,
+    ComponentDefinition, ComponentUsage, EscapeHatch, FileAnalysis, Fingerprint, FunctionMetrics,
+    Import, ImportPath, Language, TypeUsage, TypingMetrics, WeakSlot, Weakness,
 };
 pub use complexity_report::{
     ComplexityReport, FileComplexity, FunctionComplexity, complexity_report,
@@ -41,6 +42,7 @@ pub use component_report::{
     ComponentReport, ComponentUse, ExternalComponent, UnrenderedComponent, component_report,
 };
 pub use dependency::{Dependency, DependencyKind};
+pub use duplication_report::{DuplicateGroup, DuplicationReport, Occurrence, duplication_report};
 pub use graph::{
     DependencyGraph, ExternalEdge, ExternalGraph, ExternalNode, ExternalNodeKind, GraphEdge,
     GraphNode, dependency_graph, external_graph,

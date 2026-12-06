@@ -10,6 +10,32 @@ pub(super) fn is_component_name(name: &str) -> bool {
     name.contains('.') || name.starts_with(char::is_uppercase)
 }
 
+/// Whether an element is an SVG shape or group. Inside an `<svg>` (a leaf
+/// of the markup) or on their own, as icon components draw them, they are
+/// artwork, alike from one icon to the next, not markup to factor out.
+pub(super) fn is_drawing_shape(tag: &str) -> bool {
+    matches!(
+        tag,
+        "g" | "path"
+            | "circle"
+            | "ellipse"
+            | "line"
+            | "polyline"
+            | "polygon"
+            | "rect"
+            | "defs"
+            | "use"
+            | "symbol"
+            | "clipPath"
+            | "mask"
+            | "pattern"
+            | "linearGradient"
+            | "radialGradient"
+            | "stop"
+            | "filter"
+    )
+}
+
 /// The identifiers in a piece of code: `{ icon: Icon, label }` → `icon`,
 /// `Icon`, `label`. Used where the grammar keeps a binding as raw text.
 pub(super) fn identifiers_in(text: &str) -> impl Iterator<Item = &str> {
@@ -36,6 +62,16 @@ mod tests {
         }
         for name in ["div", "svg:rect", "svelte:head", "my-card", "Foo-Bar", ""] {
             assert!(!is_component_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn drawing_shapes() {
+        for tag in ["g", "path", "clipPath", "linearGradient"] {
+            assert!(is_drawing_shape(tag), "{tag}");
+        }
+        for tag in ["svg", "div", "text", "Path"] {
+            assert!(!is_drawing_shape(tag), "{tag}");
         }
     }
 

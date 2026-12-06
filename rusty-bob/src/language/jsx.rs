@@ -6,8 +6,9 @@ use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
+use super::duplication::{self, DYNAMIC_ATTRIBUTE, MarkupRules, Role};
 use super::javascript::bound_identifiers;
-use super::markup::{file_stem, is_component_name};
+use super::markup::{file_stem, is_component_name, is_drawing_shape};
 use super::{Visit, node_text, visit_descendants};
 use crate::analysis::{ComponentDefinition, ComponentUsage, FileAnalysis};
 
@@ -18,6 +19,107 @@ pub(super) fn analyze(root: Node, source_code: &[u8], analysis: &mut FileAnalysi
     analysis
         .components
         .extend(component_definitions(root, source_code, &analysis.path));
+    analysis.fingerprints = duplication::fingerprints(root, source_code, &JsxMarkup);
+}
+
+/// JSX trees, found anywhere in the code; JavaScript between them is looked through.
+struct JsxMarkup;
+
+impl MarkupRules for JsxMarkup {
+    fn role<'tree>(&self, node: Node<'tree>, source_code: &[u8]) -> Role<'tree> {
+        match node.kind() {
+            "jsx_element" => {
+                let Some(opening) = node.child_by_field_name("open_tag") else {
+                    return Role::Transparent;
+                };
+                let (tag, attributes, detached) = jsx_tag(opening, source_code);
+                if is_drawing_shape(&tag) {
+                    return Role::Ignored;
+                }
+                // An `<svg>` is a leaf.
+                let content = if tag == "svg" {
+                    Vec::new()
+                } else {
+                    let mut cursor = node.walk();
+                    node.named_children(&mut cursor)
+                        .filter(|child| {
+                            !matches!(child.kind(), "jsx_opening_element" | "jsx_closing_element")
+                        })
+                        .collect()
+                };
+                Role::Element {
+                    tag,
+                    attributes,
+                    content,
+                    detached,
+                }
+            }
+            "jsx_self_closing_element" => {
+                let (tag, attributes, detached) = jsx_tag(node, source_code);
+                if is_drawing_shape(&tag) {
+                    return Role::Ignored;
+                }
+                Role::Element {
+                    tag,
+                    attributes,
+                    content: Vec::new(),
+                    detached,
+                }
+            }
+            "jsx_expression" => {
+                let mut cursor = node.walk();
+                let content: Vec<Node> = node
+                    .named_children(&mut cursor)
+                    .filter(|child| child.kind() != "comment")
+                    .collect();
+                if content.is_empty() {
+                    // `{/* note */}`
+                    Role::Ignored
+                } else {
+                    Role::Block {
+                        label: "{}",
+                        content,
+                    }
+                }
+            }
+            "jsx_text"
+            | "html_character_reference"
+            | "comment"
+            | "string"
+            | "template_string"
+            | "regex"
+            | "number" => Role::Ignored,
+            _ => Role::Transparent,
+        }
+    }
+}
+
+/// The tag of an opening or self-closing element (`""` for a fragment), its
+/// attribute names, and the attribute values that may hold JSX of their own.
+fn jsx_tag<'tree>(tag: Node<'tree>, source_code: &[u8]) -> (String, Vec<String>, Vec<Node<'tree>>) {
+    let name = tag
+        .child_by_field_name("name")
+        .map(|name| node_text(name, source_code))
+        .unwrap_or_default();
+    let mut attributes = Vec::new();
+    let mut detached = Vec::new();
+    let mut cursor = tag.walk();
+    for attribute in tag.children_by_field_name("attribute", &mut cursor) {
+        match attribute.kind() {
+            "jsx_attribute" => {
+                if let Some(attribute_name) = attribute.named_child(0) {
+                    attributes.push(node_text(attribute_name, source_code));
+                }
+                detached.extend(
+                    attribute
+                        .named_child(1)
+                        .filter(|value| value.kind() != "string"),
+                );
+            }
+            _ => attributes.push(DYNAMIC_ATTRIBUTE.to_owned()),
+        }
+    }
+    (name, attributes, detached)
 }
 
 const JSX_ELEMENTS: [&str; 3] = ["jsx_element", "jsx_self_closing_element", "jsx_fragment"];
@@ -331,8 +433,10 @@ fn contains_jsx(node: Node) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::{JsxMarkup, duplication};
     use crate::analysis::{ComponentDefinition, Language};
     use crate::language::analyze_file;
+    use crate::language::duplication::Candidate;
 
     /// `(name, line, bound_locally)` of every usage.
     fn usages(language: Language, source_code: &str) -> Vec<(String, usize, bool)> {
@@ -490,6 +594,120 @@ mod tests {
                 definition("Inner", 3, &["Memo", "Connected", "default"]),
             ]
         );
+    }
+
+    /// Every element subtree of a TSX snippet, whatever its size.
+    fn candidates(source_code: &str) -> Vec<Candidate> {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_typescript::LANGUAGE_TSX.into())
+            .expect("compatible grammar");
+        let tree = parser.parse(source_code, None).expect("parsed");
+        duplication::candidates(tree.root_node(), source_code.as_bytes(), &JsxMarkup)
+    }
+
+    /// The structure of the first element of each snippet.
+    fn structures(snippets: &[&str]) -> Vec<u64> {
+        snippets
+            .iter()
+            .map(|snippet| candidates(snippet)[0].structure)
+            .collect()
+    }
+
+    #[test]
+    fn copies_differing_in_texts_and_values_share_their_structure() {
+        let original = "<div a=\"1\" b={x}><p>hello</p><span /></div>";
+        let edited = "<div b=\"2\"\n  a={y}><p>bye</p><span /></div>";
+        let reformatted = "<div a=\"1\" b={x}>\n  <p>hello</p>\n  <span />\n</div>";
+        let [original, edited, reformatted] =
+            [original, edited, reformatted].map(|snippet| candidates(snippet)[0].clone());
+        assert_eq!(original.structure, edited.structure);
+        assert_ne!(original.exact, edited.exact);
+        assert_eq!(original.exact, reformatted.exact);
+        assert_eq!(
+            (original.line, original.end_line, original.element_count),
+            (1, 1, 3)
+        );
+        assert_eq!((reformatted.line, reformatted.end_line), (1, 4));
+    }
+
+    #[test]
+    fn tags_attribute_names_and_nesting_make_the_structure() {
+        let [base, other_child, other_attribute, other_tag, nested] = structures(&[
+            "<div><p /></div>",
+            "<div><span /></div>",
+            "<div c><p /></div>",
+            "<section><p /></section>",
+            "<div><p><b /></p></div>",
+        ])[..] else {
+            unreachable!()
+        };
+        for other in [other_child, other_attribute, other_tag, nested] {
+            assert_ne!(base, other);
+        }
+    }
+
+    #[test]
+    fn spreads_are_one_dynamic_attribute() {
+        let structures = structures(&[
+            "<Card {...props} />",
+            "<Card {...rest} />",
+            "<Card name={x} />",
+        ]);
+        assert_eq!(structures[0], structures[1]);
+        assert_ne!(structures[0], structures[2]);
+    }
+
+    #[test]
+    fn interpolations_and_comments_are_like_text() {
+        let structures = structures(&[
+            "<p>{name}</p>",
+            "<p>text</p>",
+            "<p>{/* note */}text</p>",
+            "<p>{cond && <b />}</p>",
+        ]);
+        assert_eq!(structures[0], structures[1]);
+        assert_eq!(structures[0], structures[2]);
+        assert_ne!(structures[0], structures[3]);
+    }
+
+    #[test]
+    fn markup_inside_expressions_belongs_to_the_enclosing_element() {
+        let mapped =
+            candidates("const list = <ul>{items.map((item) => <li key={item}><a /></li>)}</ul>;");
+        let summary: Vec<(usize, Option<usize>)> = mapped
+            .iter()
+            .map(|candidate| (candidate.element_count, candidate.parent))
+            .collect();
+        assert_eq!(summary, [(3, None), (2, Some(0)), (1, Some(1))]);
+        let conditional = candidates("const list = <ul>{open && <li key={id}><a /></li>}</ul>;");
+        assert_eq!(mapped[0].structure, conditional[0].structure);
+    }
+
+    #[test]
+    fn drawings_are_not_markup() {
+        let summary = |source_code: &str| -> Vec<usize> {
+            candidates(source_code)
+                .iter()
+                .map(|candidate| candidate.element_count)
+                .collect()
+        };
+        // An `<svg>` is a leaf; shapes on their own are skipped.
+        assert_eq!(
+            summary("<button><svg><path /><path /></svg></button>"),
+            [2, 1]
+        );
+        assert_eq!(summary("const icon = <><path /><g><path /></g></>;"), [1]);
+    }
+
+    #[test]
+    fn markup_in_attribute_values_is_detached_from_its_element() {
+        let summary: Vec<(usize, Option<usize>)> =
+            candidates("<Route path=\"/\" element={<Page><A /></Page>} />")
+                .iter()
+                .map(|candidate| (candidate.element_count, candidate.parent))
+                .collect();
+        assert_eq!(summary, [(1, None), (2, Some(0)), (1, Some(1))]);
     }
 
     #[test]
