@@ -97,8 +97,9 @@ pub struct ComponentDefinition {
     /// export, the file name up to its first `.`.
     pub name: String,
     pub line: usize,
-    /// The names other files import it by: `default`, its own name when
-    /// exported, the aliases of `export { Name as Alias }`.
+    /// The other names it goes by: `default`, its own name when exported,
+    /// the aliases of `export { Name as Alias }`, and the constants wrapping
+    /// it (`const Memo = memo(Name)`).
     pub exports: Vec<String>,
 }
 

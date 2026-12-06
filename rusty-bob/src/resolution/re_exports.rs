@@ -21,6 +21,10 @@ pub(super) struct ReExportFollower<'a> {
 /// The defining file, and the re-exporting files passed on the way, nearest first.
 pub(super) struct Followed {
     pub(super) target: String,
+    /// The name the item has in `target` (`Card` re-exported from
+    /// `export { default as Card }` is `default` there); `None` when a
+    /// re-export of the whole module (`export * as ns`) was reached.
+    pub(super) item: Option<String>,
     pub(super) via: Vec<String>,
 }
 
@@ -48,22 +52,23 @@ impl<'a> ReExportFollower<'a> {
     /// neither declares nor re-exports it (then that file is the target).
     pub(super) fn follow(&self, file: &str, item: &str) -> Followed {
         let mut current = file.to_owned();
-        let mut item = item.to_owned();
+        let mut item = Some(item.to_owned());
         let mut via = Vec::new();
         let mut visited = HashSet::new();
-        while via.len() < MAXIMUM_STEPS && visited.insert((current.clone(), item.clone())) {
-            let Some(step) = self.next_step(&current, &item) else {
+        while let Some(name) = item.clone()
+            && via.len() < MAXIMUM_STEPS
+            && visited.insert((current.clone(), name.clone()))
+        {
+            let Some(step) = self.next_step(&current, &name) else {
                 break;
             };
             via.push(std::mem::replace(&mut current, step.file));
-            match step.item {
-                Some(next_item) => item = next_item,
-                // Re-exported as a whole module (`export * as ns`, `pub use m`): stop there.
-                None => break,
-            }
+            // `None`: re-exported as a whole module (`export * as ns`, `pub use m`); stop there.
+            item = step.item;
         }
         Followed {
             target: current,
+            item,
             via,
         }
     }

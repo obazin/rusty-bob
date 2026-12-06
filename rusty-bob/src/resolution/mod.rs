@@ -9,6 +9,7 @@
 
 mod aliases;
 mod cargo;
+mod components;
 mod java;
 mod javascript;
 mod node_package;
@@ -28,6 +29,7 @@ pub use aliases::{
     path_aliases,
 };
 pub use cargo::{CargoManifestError, CargoPackage, parse_cargo_manifest};
+pub use components::{ComponentTarget, RenderedComponent};
 pub use node_package::{NodePackage, PackageJsonError, parse_package_json};
 
 /// Configuration that file layout alone cannot reveal.
@@ -54,6 +56,9 @@ pub struct Resolution {
     pub dependencies: Vec<Dependency>,
     pub external_imports: Vec<ExternalImport>,
     pub unresolved_imports: Vec<UnresolvedImport>,
+    /// Every component rendered in the tree, in file order, and what it is.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub component_usages: Vec<RenderedComponent>,
 }
 
 /// An import of a package outside the analysed tree: standard library,
@@ -191,6 +196,8 @@ pub fn resolve_dependencies(
             }
         }
     }
+    resolution.component_usages =
+        components::resolve_component_usages(analyses, &resolve_path, &follower);
     resolution
 }
 

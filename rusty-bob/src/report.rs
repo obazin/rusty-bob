@@ -9,6 +9,7 @@ use serde::Serialize;
 use crate::algorithms::strongly_connected_components;
 use crate::analysis::FileAnalysis;
 use crate::complexity_report::{ComplexityReport, complexity_report};
+use crate::component_report::{ComponentReport, component_report};
 use crate::dependency::Dependency;
 use crate::graph::Interner;
 use crate::resolution::{Resolution, UnresolvedImport};
@@ -30,6 +31,7 @@ pub struct Report {
     pub unresolved_imports: Vec<UnresolvedImport>,
     pub complexity: ComplexityReport,
     pub typing: TypingReport,
+    pub components: ComponentReport,
 }
 
 /// Files caught in dependency cycles with each other: none can be understood,
@@ -105,6 +107,7 @@ pub fn create_report(resolution: &Resolution, analyses: &[FileAnalysis]) -> Repo
         unresolved_imports: resolution.unresolved_imports.clone(),
         complexity: complexity_report(analyses),
         typing: typing_report(resolution, analyses),
+        components: component_report(resolution, analyses),
     }
 }
 

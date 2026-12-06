@@ -115,16 +115,24 @@ fn local_bindings(function: Node, source_code: &[u8]) -> HashSet<String> {
 }
 
 /// Top-level components: capitalized functions, classes and constants whose
-/// code contains JSX, with the names they are exported by. `export default
+/// code contains JSX, with the other names they go by. `export default
 /// Name`, `export default memo(Name)` and `export { Name as Alias }` add to
-/// the exports of `Name`; an anonymous default export containing JSX is a
-/// component named after the file.
+/// the names of `Name`, and so does a capitalized constant wrapping it
+/// (`export const Memo = memo(Name, equal)`); an anonymous default export
+/// containing JSX is a component named after the file.
 fn component_definitions(root: Node, source_code: &[u8], path: &str) -> Vec<ComponentDefinition> {
     let mut definitions: Vec<ComponentDefinition> = Vec::new();
-    // Exports naming a component declared elsewhere in the file: (local name, exported name).
+    // Names a component declared elsewhere in the file goes by: (local name, other name).
     let mut exported_later: Vec<(String, String)> = Vec::new();
     let mut cursor = root.walk();
     for statement in root.named_children(&mut cursor) {
+        let declaration = match statement.kind() {
+            "export_statement" => statement.child_by_field_name("declaration"),
+            _ => Some(statement),
+        };
+        if let Some(declaration) = declaration {
+            exported_later.extend(wrapping_constants(declaration, source_code));
+        }
         if statement.kind() != "export_statement" {
             definitions.extend(declared_components(statement, source_code, false));
             continue;
@@ -174,16 +182,53 @@ fn component_definitions(root: Node, source_code: &[u8], path: &str) -> Vec<Comp
             }
         }
     }
-    for (name, exported) in exported_later {
+    // A wrapper's own names go to the component it wraps: `const Memo =
+    // memo(Card); export default Memo`. Each step names an earlier one.
+    let mut resolved: Vec<(String, String)> = Vec::new();
+    for (name, other) in exported_later {
+        let wrapped = resolved
+            .iter()
+            .rev()
+            .find(|(_, earlier)| *earlier == name)
+            .filter(|_| !definitions.iter().any(|definition| definition.name == name))
+            .map_or(name, |(wrapped, _)| wrapped.clone());
+        resolved.push((wrapped, other));
+    }
+    for (name, other) in resolved {
         if let Some(definition) = definitions
             .iter_mut()
             .find(|definition| definition.name == name)
-            && !definition.exports.contains(&exported)
+            && !definition.exports.contains(&other)
         {
-            definition.exports.push(exported);
+            definition.exports.push(other);
         }
     }
     definitions
+}
+
+/// `const Memo = memo(Card, equal)`: (wrapped name, wrapper name) for each
+/// capitalized constant whose value only wraps another name.
+fn wrapping_constants(statement: Node, source_code: &[u8]) -> Vec<(String, String)> {
+    if !matches!(
+        statement.kind(),
+        "lexical_declaration" | "variable_declaration"
+    ) {
+        return Vec::new();
+    }
+    let mut cursor = statement.walk();
+    statement
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() == "variable_declarator")
+        .filter_map(|declarator| {
+            let name = node_text(declarator.child_by_field_name("name")?, source_code);
+            let value = declarator.child_by_field_name("value")?;
+            if !is_component_name(&name) || name.contains('.') || contains_jsx(value) {
+                return None;
+            }
+            let wrapped = wrapped_identifier(value, source_code)?;
+            (wrapped != name).then_some((wrapped, name))
+        })
+        .collect()
 }
 
 /// The components a declaration statement defines; `exported` when the
@@ -249,19 +294,14 @@ fn is_component_value(value: Node) -> bool {
     }
 }
 
-/// `Name`, `memo(Name)`, `connect(state)(Name)`, `forwardRef(Name)`: the
-/// identifier an exported value wraps, if it is nothing but that.
+/// `Name`, `memo(Name, equal)`, `connect(state)(Name)`, `forwardRef(Name)`:
+/// the identifier a value wraps, as the first argument of calls.
 fn wrapped_identifier(value: Node, source_code: &[u8]) -> Option<String> {
     match value.kind() {
         "identifier" => Some(node_text(value, source_code)),
         "call_expression" => {
             let arguments = value.child_by_field_name("arguments")?;
-            let mut cursor = arguments.walk();
-            let mut named = arguments.named_children(&mut cursor);
-            let first = named.next()?;
-            (named.next().is_none())
-                .then(|| wrapped_identifier(first, source_code))
-                .flatten()
+            wrapped_identifier(arguments.named_child(0)?, source_code)
         }
         "parenthesized_expression" => wrapped_identifier(value.named_child(0)?, source_code),
         _ => None,
@@ -437,6 +477,18 @@ mod tests {
                 "export { default as Card } from './Card';\nexport default { size: 1 };"
             )
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn constants_wrapping_a_component_name_it() {
+        let source_code = "function ExcalidrawBase() { return <div />; }\nexport const Excalidraw = React.memo(ExcalidrawBase, areEqual);\nconst Inner = () => <p />;\nconst Memo = memo(Inner);\nconst Connected = connect(state)(Memo);\nexport default Connected;\nexport const Store = createStore(reducer);";
+        assert_eq!(
+            definitions("src/index.tsx", source_code),
+            [
+                definition("ExcalidrawBase", 1, &["Excalidraw"]),
+                definition("Inner", 3, &["Memo", "Connected", "default"]),
+            ]
         );
     }
 

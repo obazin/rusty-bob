@@ -19,6 +19,7 @@ mod algorithms;
 mod analysis;
 pub mod commits;
 mod complexity_report;
+mod component_report;
 mod dependency;
 mod graph;
 mod insights;
@@ -30,11 +31,14 @@ mod typing_report;
 
 pub use algorithms::{Position, simple_cycles, spring_layout, strongly_connected_components};
 pub use analysis::{
-    EscapeHatch, FileAnalysis, FunctionMetrics, Import, ImportPath, Language, TypeUsage,
-    TypingMetrics, WeakSlot, Weakness,
+    ComponentDefinition, ComponentUsage, EscapeHatch, FileAnalysis, FunctionMetrics, Import,
+    ImportPath, Language, TypeUsage, TypingMetrics, WeakSlot, Weakness,
 };
 pub use complexity_report::{
     ComplexityReport, FileComplexity, FunctionComplexity, complexity_report,
+};
+pub use component_report::{
+    ComponentReport, ComponentUse, ExternalComponent, UnrenderedComponent, component_report,
 };
 pub use dependency::{Dependency, DependencyKind};
 pub use graph::{
@@ -50,10 +54,10 @@ pub use report::{
     create_report,
 };
 pub use resolution::{
-    CargoManifestError, CargoPackage, ExternalImport, NodePackage, PackageJsonError, PathAliases,
-    PathMapping, Resolution, ResolutionOptions, TypeScriptConfig, TypeScriptConfigError,
-    UnresolvedImport, parse_cargo_manifest, parse_package_json, parse_typescript_config,
-    path_aliases, resolve_dependencies,
+    CargoManifestError, CargoPackage, ComponentTarget, ExternalImport, NodePackage,
+    PackageJsonError, PathAliases, PathMapping, RenderedComponent, Resolution, ResolutionOptions,
+    TypeScriptConfig, TypeScriptConfigError, UnresolvedImport, parse_cargo_manifest,
+    parse_package_json, parse_typescript_config, path_aliases, resolve_dependencies,
 };
 pub use statistics::Statistics;
 pub use typing_report::{FileTyping, TypingReport, typing_report};

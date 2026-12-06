@@ -225,6 +225,10 @@ fn main() -> Result<()> {
                 .truncate(top);
             report.complexity.files_by_complexity.truncate(top);
             report.typing.files_by_penalty.truncate(top);
+            report.components.rendered.truncate(top);
+            report.components.single_use.truncate(top);
+            report.components.unrendered.truncate(top);
+            report.components.external.truncate(top);
             print_json(&report)
         }
         Command::Graph { directory, seed } => print_json(&dependency_graph(
