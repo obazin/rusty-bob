@@ -37,7 +37,10 @@ pub enum DependencyKind {
     Require,
     /// JavaScript/TypeScript `import('a')`: the module is loaded on demand.
     DynamicImport,
-    /// HTML `<script src>`, `<link href>`, `<img src>`…: a file the page loads.
+    /// A file used by its path rather than imported: one an HTML page loads
+    /// (`<script src>`, `<link href>`, `<img src>`…), one Rust embeds
+    /// (`include_str!`), or one a configuration file names (`input:
+    /// './server/app.ts'`).
     Reference,
     /// A file a framework uses by convention, without an import: a SvelteKit
     /// or Next.js page rendered inside its layout, a page's `load` file, a
