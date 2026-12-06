@@ -66,6 +66,60 @@ pub(super) fn analyze(root: Node, source_code: &[u8], analysis: &mut FileAnalysi
         }
         _ => Visit::Descend,
     });
+    re_export_imported_bindings(root, source_code, analysis);
+}
+
+/// `import Root from './card.svelte'; export { Root as Card }` passes the
+/// import on, like `export { default as Card } from './card.svelte'`: the
+/// exported name becomes a re-export of the imported one instead of a
+/// declaration, so it is followed to the file that defines it.
+fn re_export_imported_bindings(root: Node, source_code: &[u8], analysis: &mut FileAnalysis) {
+    let mut re_exports = Vec::new();
+    let mut cursor = root.walk();
+    for statement in root.named_children(&mut cursor).filter(|statement| {
+        statement.kind() == "export_statement" && statement.child_by_field_name("source").is_none()
+    }) {
+        let mut cursor = statement.walk();
+        for clause in statement
+            .named_children(&mut cursor)
+            .filter(|child| child.kind() == "export_clause")
+        {
+            for name in specifiers(clause, "export_specifier", source_code) {
+                let Some(local) = name.item else {
+                    continue;
+                };
+                let exported = name.alias.unwrap_or_else(|| local.clone());
+                let imported = analysis
+                    .imports
+                    .iter()
+                    .filter(|import| import.kind == DependencyKind::Import)
+                    .find_map(|import| {
+                        let path = import
+                            .paths
+                            .iter()
+                            .find(|path| path.local_name() == Some(local.as_str()))?;
+                        Some((import.text.clone(), path.clone()))
+                    });
+                let Some((text, path)) = imported else {
+                    continue;
+                };
+                if let Some(position) = analysis
+                    .declarations
+                    .iter()
+                    .position(|declaration| *declaration == exported)
+                {
+                    analysis.declarations.remove(position);
+                }
+                let alias = (path.item.as_deref() != Some(exported.as_str())).then_some(exported);
+                re_exports.push(Import {
+                    text,
+                    kind: DependencyKind::ReExport,
+                    paths: vec![ImportPath { alias, ..path }],
+                });
+            }
+        }
+    }
+    analysis.imports.extend(re_exports);
 }
 
 /// One name an import or re-export takes from a module.
@@ -911,6 +965,40 @@ mod tests {
             item.map(str::to_owned),
             alias.map(str::to_owned),
         )
+    }
+
+    #[test]
+    fn exporting_an_imported_binding_re_exports_it() {
+        let source_code = "import Root from './card.svelte';\nimport { Title as Heading, helper } from './parts';\nimport * as icons from './icons';\nexport { Root, Root as Card, Heading, icons, local };";
+        let analysis = analyze_file(
+            Language::TypeScript,
+            source_code.as_bytes(),
+            "src/card/index.ts",
+        );
+        assert_eq!(analysis.declarations, ["local"]);
+        let re_exports: Vec<(&str, Option<&str>, Option<&str>)> = analysis
+            .imports
+            .iter()
+            .filter(|import| import.kind == DependencyKind::ReExport)
+            .flat_map(|import| {
+                import.paths.iter().map(move |path| {
+                    (
+                        import.text.as_str(),
+                        path.item.as_deref(),
+                        path.alias.as_deref(),
+                    )
+                })
+            })
+            .collect();
+        assert_eq!(
+            re_exports,
+            [
+                ("./card.svelte", Some("default"), Some("Root")),
+                ("./card.svelte", Some("default"), Some("Card")),
+                ("./parts", Some("Title"), Some("Heading")),
+                ("./icons", None, Some("icons")),
+            ]
+        );
     }
 
     #[test]

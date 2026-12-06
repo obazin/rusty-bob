@@ -449,6 +449,47 @@ mod tests {
     }
 
     #[test]
+    fn barrels_exporting_imported_bindings_are_followed() {
+        // Shaped like shadcn-svelte's generated `index.ts`.
+        let dependencies = resolve_tree(&[
+            (
+                "src/routes/+page.svelte",
+                "<script>\n  import * as Card from '../lib/card';\n  import { CardTitle } from '../lib/card';\n</script>\n<Card.Root><CardTitle /></Card.Root>",
+            ),
+            (
+                "src/lib/card/index.ts",
+                "import Root from './card.svelte';\nimport Title from './card-title.svelte';\nexport { Root, Title, Root as Card, Title as CardTitle };",
+            ),
+            ("src/lib/card/card.svelte", "<div><slot /></div>"),
+            ("src/lib/card/card-title.svelte", "<h3><slot /></h3>"),
+        ]);
+        assert_eq!(
+            dependencies,
+            [
+                edge("src/routes/+page.svelte", "src/lib/card/index.ts", &[]),
+                edge(
+                    "src/routes/+page.svelte",
+                    "src/lib/card/card-title.svelte",
+                    &["src/lib/card/index.ts"]
+                ),
+                // Imported, then re-exported: one edge of each kind.
+                edge("src/lib/card/index.ts", "src/lib/card/card.svelte", &[]),
+                edge(
+                    "src/lib/card/index.ts",
+                    "src/lib/card/card-title.svelte",
+                    &[]
+                ),
+                edge("src/lib/card/index.ts", "src/lib/card/card.svelte", &[]),
+                edge(
+                    "src/lib/card/index.ts",
+                    "src/lib/card/card-title.svelte",
+                    &[]
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn module_and_commonjs_files_are_analysed() {
         let dependencies = resolve_tree(&[
             (
