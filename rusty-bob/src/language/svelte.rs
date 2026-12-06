@@ -1,10 +1,12 @@
 //! Svelte components: the `<script>` blocks are JavaScript or TypeScript,
 //! parsed in place so that lines and byte offsets stay those of the component.
 //!
-//! The markup and styles are not analysed: they cannot import anything, and
-//! the expressions in the markup are not functions of the component.
+//! The component is parsed with the Svelte grammar to find its scripts. When
+//! the grammar has to recover from markup it does not know (newer Svelte
+//! syntax, broken markup) and loses a script on the way, a byte scanner
+//! finds them instead.
 
-use tree_sitter::{Point, Range};
+use tree_sitter::{Node, Parser, Point, Range};
 
 /// Where a component's code is, and what it is written in.
 pub(super) struct Scripts {
@@ -14,10 +16,97 @@ pub(super) struct Scripts {
     pub(super) typescript: bool,
 }
 
-/// Finds the component's scripts: `<script>` blocks outside comments,
-/// styles and `<svelte:head>` (whose scripts are left in the page as
-/// written), without a `src` and holding JavaScript or TypeScript.
+/// Finds the component's scripts: top-level `<script>` blocks (not those in
+/// `<svelte:head>`, left in the page as written, nor in comments or styles),
+/// without a `src` and holding JavaScript or TypeScript.
 pub(super) fn scripts(source_code: &[u8]) -> Scripts {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_svelte_ng::LANGUAGE.into())
+        .expect("the Svelte grammar is ABI-compatible with the tree-sitter runtime");
+    let Some(tree) = parser.parse(source_code, None) else {
+        return scanned_scripts(source_code);
+    };
+    let document = tree.root_node();
+    let parsed = parsed_scripts(document, source_code);
+    if document.has_error() {
+        let scanned = scanned_scripts(source_code);
+        if scanned.ranges.len() > parsed.ranges.len() {
+            return scanned;
+        }
+    }
+    parsed
+}
+
+/// The scripts among the top-level elements of a parsed component.
+fn parsed_scripts(document: Node, source_code: &[u8]) -> Scripts {
+    let mut scripts = Scripts {
+        ranges: Vec::new(),
+        typescript: false,
+    };
+    let mut cursor = document.walk();
+    for script in document
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() == "script_element")
+    {
+        let mut cursor = script.walk();
+        let children: Vec<Node> = script.named_children(&mut cursor).collect();
+        let attributes = children
+            .iter()
+            .find(|child| child.kind() == "start_tag")
+            .map(|start_tag| parsed_attributes(*start_tag, source_code))
+            .unwrap_or_default();
+        let content = children
+            .iter()
+            .find(|child| child.kind() == "raw_text" && child.start_byte() < child.end_byte());
+        if let Some(content) = content
+            && attributes.holds_code()
+        {
+            scripts.typescript |= attributes.is_typescript();
+            scripts.ranges.push(content.range());
+        }
+    }
+    scripts
+}
+
+/// The attributes of a parsed `<script>` start tag that say what it holds.
+fn parsed_attributes(start_tag: Node, source_code: &[u8]) -> Attributes {
+    let text = |node: Node| String::from_utf8_lossy(&source_code[node.byte_range()]).into_owned();
+    let mut attributes = Attributes::default();
+    let mut cursor = start_tag.walk();
+    for attribute in start_tag
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() == "attribute")
+    {
+        let mut cursor = attribute.walk();
+        let mut name = None;
+        let mut value = None;
+        for part in attribute.named_children(&mut cursor) {
+            match part.kind() {
+                "attribute_name" => name = Some(text(part).to_ascii_lowercase()),
+                "attribute_value" => value = Some(text(part).to_ascii_lowercase()),
+                "quoted_attribute_value" => {
+                    value = Some(
+                        part.named_child(0)
+                            .map(|inner| text(inner).to_ascii_lowercase())
+                            .unwrap_or_default(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        match name.as_deref() {
+            Some("lang") => attributes.language = value,
+            Some("type") => attributes.mime_type = value,
+            Some("src") => attributes.source = true,
+            _ => {}
+        }
+    }
+    attributes
+}
+
+/// The byte scanner: `<script>` blocks outside comments, styles and `<svelte:head>`.
+fn scanned_scripts(source_code: &[u8]) -> Scripts {
     let mut scripts = Scripts {
         ranges: Vec::new(),
         typescript: false,
@@ -270,6 +359,42 @@ mod tests {
 "#;
         assert_eq!(script_texts(source_code), ["let kept: T;"]);
         assert!(scripts(source_code.as_bytes()).typescript);
+    }
+
+    #[test]
+    fn empty_scripts_hold_no_code() {
+        assert!(script_texts("<script></script>\n<script lang=\"ts\"></script>").is_empty());
+        assert_eq!(script_texts("<script></script><script> </script>"), [" "]);
+    }
+
+    #[test]
+    fn a_closing_tag_inside_a_string_ends_the_script_as_in_html() {
+        assert_eq!(
+            script_texts("<script>let tag = '</script>';</script>"),
+            ["let tag = '"]
+        );
+    }
+
+    #[test]
+    fn syntax_the_grammar_does_not_know_keeps_the_scripts() {
+        let source_code = "<script lang=\"ts\">\n  import Tooltip from './Tooltip.svelte';\n</script>\n<div {@attach tooltip}><Tooltip /></div>\n";
+        assert_eq!(
+            script_texts(source_code),
+            ["\n  import Tooltip from './Tooltip.svelte';\n"]
+        );
+    }
+
+    #[test]
+    fn scripts_lost_by_the_grammar_are_scanned() {
+        // An unclosed block makes the grammar swallow what follows.
+        for source_code in [
+            "<p>{#if open}</p>\n<script>\n  let count = 0;\n</script>\n",
+            "<div class=\"{a\" <Foo\n<script>\n  let count = 0;\n</script>\n",
+        ] {
+            assert_eq!(script_texts(source_code), ["\n  let count = 0;\n"]);
+            let analysis = analyze_file(Language::Svelte, source_code.as_bytes(), "src/A.svelte");
+            assert_eq!(analysis.declarations, ["default", "count"]);
+        }
     }
 
     #[test]
