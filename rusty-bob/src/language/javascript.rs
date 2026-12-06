@@ -261,16 +261,41 @@ fn declared_names(statement: Node, source_code: &[u8], declarations: &mut Vec<St
                 .named_children(&mut cursor)
                 .filter(|child| child.kind() == "variable_declarator")
             {
-                if let Some(name) = declarator
-                    .child_by_field_name("name")
-                    .filter(|name| name.kind() == "identifier")
-                {
-                    declarations.push(node_text(name, source_code));
+                if let Some(pattern) = declarator.child_by_field_name("name") {
+                    declarations.extend(bound_identifiers(pattern, source_code));
                 }
             }
         }
         _ => {}
     }
+}
+
+/// The names a binding pattern introduces: `a`, `{ a, b: c, ...rest }` →
+/// `a`, `c`, `rest`; `[x, y = 1]` → `x`, `y`; a TypeScript parameter's pattern.
+pub(super) fn bound_identifiers(pattern: Node, source_code: &[u8]) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut pending = vec![pattern];
+    while let Some(node) = pending.pop() {
+        match node.kind() {
+            "identifier" | "shorthand_property_identifier_pattern" => {
+                names.push(node_text(node, source_code));
+            }
+            "pair_pattern" => pending.extend(node.child_by_field_name("value")),
+            "assignment_pattern" | "object_assignment_pattern" => {
+                pending.extend(node.child_by_field_name("left"));
+            }
+            "required_parameter" | "optional_parameter" => {
+                pending.extend(node.child_by_field_name("pattern"));
+            }
+            "object_pattern" | "array_pattern" | "rest_pattern" => {
+                let mut cursor = node.walk();
+                let children: Vec<Node> = node.named_children(&mut cursor).collect();
+                pending.extend(children.into_iter().rev());
+            }
+            _ => {}
+        }
+    }
+    names
 }
 
 /// `A` in `A.B.C`, which nests as a `member_expression` inside a `nested_identifier`.

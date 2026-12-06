@@ -67,6 +67,39 @@ pub struct FileAnalysis {
     /// which has no type annotations, and for Svelte components whose
     /// scripts are JavaScript.
     pub typing: Option<TypingMetrics>,
+    /// UI components rendered by this file (`<Card />`), in document order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub component_usages: Vec<ComponentUsage>,
+    /// UI components this file defines: the component of a Svelte file,
+    /// React-style components of JavaScript and TypeScript files.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<ComponentDefinition>,
+}
+
+/// A component rendered in markup: a JSX element or Svelte tag naming a
+/// component rather than an HTML element.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ComponentUsage {
+    /// As written: `Card`, `Icons.Close`, `item.icon`.
+    pub name: String,
+    pub line: usize,
+    /// The first name segment is bound inside the file by something other
+    /// than an import or a top-level declaration: a parameter or local
+    /// variable of an enclosing function, a `{#each}` item, a `let:`
+    /// directive… It then names whatever was passed in, not a known component.
+    pub bound_locally: bool,
+}
+
+/// A component defined by a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ComponentDefinition {
+    /// The declared name; for a Svelte component or an anonymous default
+    /// export, the file name up to its first `.`.
+    pub name: String,
+    pub line: usize,
+    /// The names other files import it by: `default`, its own name when
+    /// exported, the aliases of `export { Name as Alias }`.
+    pub exports: Vec<String>,
 }
 
 /// How strongly the function signatures of one file are typed.

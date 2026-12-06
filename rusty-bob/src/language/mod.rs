@@ -3,6 +3,8 @@
 mod complexity;
 mod java;
 mod javascript;
+mod jsx;
+mod markup;
 mod python;
 mod rust;
 mod svelte;
@@ -57,6 +59,8 @@ pub fn analyze_file(language: Language, source_code: &[u8], path: &str) -> FileA
         type_usages: Vec::new(),
         functions: Vec::new(),
         typing: None,
+        component_usages: Vec::new(),
+        components: Vec::new(),
     };
     let (syntax, included_ranges) = match language {
         Language::Java => (Syntax::Java, Vec::new()),
@@ -68,7 +72,9 @@ pub fn analyze_file(language: Language, source_code: &[u8], path: &str) -> FileA
         Language::Svelte => {
             // Importing a component takes its default export.
             analysis.declarations.push("default".to_owned());
-            let scripts = svelte::scripts(source_code);
+            let component = svelte::parse(source_code);
+            svelte::analyze_markup(&component, source_code, &mut analysis);
+            let scripts = component.scripts;
             if scripts.ranges.is_empty() {
                 return analysis;
             }
@@ -93,7 +99,12 @@ pub fn analyze_file(language: Language, source_code: &[u8], path: &str) -> FileA
     match syntax {
         Syntax::Java => java::analyze(root, source_code, &mut analysis),
         Syntax::JavaScript | Syntax::TypeScript | Syntax::Tsx => {
-            javascript::analyze(root, source_code, &mut analysis)
+            javascript::analyze(root, source_code, &mut analysis);
+            if language == Language::Svelte {
+                svelte::mark_script_bindings(&mut analysis);
+            } else {
+                jsx::analyze(root, source_code, &mut analysis);
+            }
         }
         Syntax::Python => python::analyze(root, source_code, &mut analysis),
         Syntax::Rust => rust::analyze(root, source_code, &mut analysis),
