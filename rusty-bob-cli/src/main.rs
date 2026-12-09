@@ -19,9 +19,9 @@ use rusty_bob::commits::{
 };
 use rusty_bob::{
     ExternalNodeKind, FileAnalysis, InsightOptions, Language, PathAliases, Resolution,
-    ResolutionOptions, TypeScriptConfig, analyze_file, create_report, dependency_graph,
-    external_graph, insights, parse_cargo_manifest, parse_package_json, parse_typescript_config,
-    path_aliases, resolve_dependencies,
+    ResolutionOptions, TypeScriptConfig, analyze_file, component_graph, create_report,
+    dependency_graph, external_graph, insights, parse_cargo_manifest, parse_package_json,
+    parse_typescript_config, path_aliases, resolve_dependencies,
 };
 use serde::Serialize;
 
@@ -148,8 +148,9 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         seed: u64,
     },
-    /// Interactive HTML report of the file dependency graph and of the
-    /// external packages each file imports, as one self-contained page.
+    /// Interactive HTML report of the file dependency graph, of the external
+    /// packages each file imports and of the UI components each file
+    /// renders, by atomic design layer, as one self-contained page.
     GraphHtml {
         directory: PathBuf,
         /// File the report is written to.
@@ -297,9 +298,11 @@ fn main() -> Result<()> {
 
 /// Writes the HTML report of `directory` to `output`, named after the directory.
 fn write_graph_report(directory: &Path, output: &Path, seed: u64) -> Result<()> {
-    let resolution = resolve_directory(directory)?;
+    let scanned = scan_directory(directory)?;
+    let resolution = resolve_scanned(directory, &scanned);
     let internal = dependency_graph(&resolution.dependencies, seed);
     let external = external_graph(&resolution.external_imports, seed);
+    let components = component_graph(&resolution, &scanned.analyses);
     let title = fs::canonicalize(directory)
         .ok()
         .and_then(|path| {
@@ -307,18 +310,22 @@ fn write_graph_report(directory: &Path, output: &Path, seed: u64) -> Result<()> 
                 .map(|name| name.to_string_lossy().into_owned())
         })
         .unwrap_or_else(|| directory.display().to_string());
-    fs::write(output, html_report::render(&title, &internal, &external))
-        .with_context(|| format!("writing {}", output.display()))?;
+    fs::write(
+        output,
+        html_report::render(&title, &internal, &external, &components),
+    )
+    .with_context(|| format!("writing {}", output.display()))?;
     let package_count = external
         .nodes
         .iter()
         .filter(|node| node.kind == ExternalNodeKind::Package)
         .count();
     eprintln!(
-        "wrote {}: {} files and {} dependencies, {package_count} external packages",
+        "wrote {}: {} files and {} dependencies, {package_count} external packages, {} component files",
         output.display(),
         internal.nodes.len(),
         internal.edges.len(),
+        components.nodes.len(),
     );
     Ok(())
 }

@@ -19,6 +19,7 @@ mod algorithms;
 mod analysis;
 pub mod commits;
 mod complexity_report;
+mod component_graph;
 mod component_report;
 mod dead_files;
 mod dependency;
@@ -39,6 +40,7 @@ pub use analysis::{
 pub use complexity_report::{
     ComplexityReport, FileComplexity, FunctionComplexity, complexity_report,
 };
+pub use component_graph::{ComponentEdge, ComponentGraph, ComponentNode, Layer, component_graph};
 pub use component_report::{
     ComponentReport, ComponentUse, ExternalComponent, UnrenderedComponent, component_report,
 };

@@ -57,7 +57,8 @@
   }
 
   /** Names too common to identify a file alone: shown with their directory. */
-  const GENERIC_FILE_NAME = /^(mod\.rs|lib\.rs|main\.rs|__init__\.py|__main__\.py|index\.[cm]?[jt]sx?|package-info\.java)$/;
+  const GENERIC_FILE_NAME =
+    /^(mod\.rs|lib\.rs|main\.rs|__init__\.py|__main__\.py|index\.[cm]?[jt]sx?|package-info\.java|\+[a-z]+(@[^.]*)?(\.server)?\.(svelte|[jt]s)|(page|layout|route|loading|error|template|not-found|default)\.[jt]sx?)$/;
 
   function fileLabel(path) {
     const name = baseName(path);
@@ -247,6 +248,7 @@
         label: fileLabel(node.name),
         path: node.name,
         tightlyCoupled: node.tightly_coupled,
+        flagged: node.tightly_coupled,
       });
     });
     data.edges.forEach((edge) => {
@@ -257,7 +259,7 @@
       graph.setNodeAttribute(node, "size", Math.min(5 + 1.8 * Math.sqrt(graph.inDegree(node)), 18));
     });
     graph.forEachEdge((edge, attributes, source, target, sourceAttributes, targetAttributes) => {
-      graph.setEdgeAttribute(edge, "coupled", sourceAttributes.tightlyCoupled && targetAttributes.tightlyCoupled);
+      graph.setEdgeAttribute(edge, "flagged", sourceAttributes.tightlyCoupled && targetAttributes.tightlyCoupled);
     });
 
     // Directory groups.
@@ -359,14 +361,14 @@
       if (!state.isFocused) return "hidden";
       return graphState.crowdedFocus ? "auto" : "visible";
     }
-    if (graphState.highlightCoupled) return attributes.tightlyCoupled ? "auto" : "hidden";
+    if (graphState.highlightFlagged) return attributes.flagged ? "auto" : "hidden";
     return attributes.alwaysLabel ? "visible" : "auto";
   }
 
   function nodeDepth(attributes, state, graphState) {
     if (state.isHovered || state.isSelected) return "topNodes";
     if (graphState.hasFocus && state.isFocused) return "topNodes";
-    if (graphState.highlightCoupled && attributes.tightlyCoupled) return "topNodes";
+    if (graphState.highlightFlagged && attributes.flagged) return "topNodes";
     return "nodes";
   }
 
@@ -376,7 +378,8 @@
       if (state.focusDirection === "incoming") return tokens.incoming;
       return tokens.edgeDimmed;
     }
-    if (graphState.highlightCoupled) return attributes.coupled ? tokens.critical : tokens.edgeDimmed;
+    if (graphState.highlightFlagged) return attributes.flagged ? tokens.critical : tokens.edgeDimmed;
+    if (graphState.showFlaggedEdges && attributes.flagged) return tokens.critical;
     return tokens.edge;
   }
 
@@ -390,7 +393,12 @@
       },
       customNodeState: { isFocused: false, isSelected: false },
       customEdgeState: { focusDirection: "none" },
-      customGraphState: { hasFocus: false, crowdedFocus: false, highlightCoupled: false },
+      customGraphState: {
+        hasFocus: false,
+        crowdedFocus: false,
+        highlightFlagged: false,
+        showFlaggedEdges: Boolean(view.showFlaggedEdges),
+      },
       settings: {
         itemSizesReference: "screen",
         enableNodeDrag: true,
@@ -472,6 +480,7 @@
     renderer.on("clickStage", () => selectNode(view, null));
     renderer.on("nodeDragStart", ({ node }) => view.graph.setNodeAttribute(node, "fixed", true));
     renderer.on("nodeDragEnd", ({ node }) => view.graph.removeNodeAttribute(node, "fixed"));
+    if (view.mounted) view.mounted(view);
   }
 
   function applyFocus(view) {
@@ -532,7 +541,7 @@
     searchValue: (node, attributes) => attributes.path,
     searchLabel: () => null,
     nodeColor(attributes, state, graphState) {
-      if (graphState.highlightCoupled && !graphState.hasFocus) {
+      if (graphState.highlightFlagged && !graphState.hasFocus) {
         return attributes.tightlyCoupled ? tokens.critical : tokens.nodeDimmed;
       }
       if (graphState.hasFocus && !state.isFocused) return tokens.nodeDimmed;
@@ -580,7 +589,7 @@
       checkbox.addEventListener("change", () => {
         internalState.highlightCoupled = checkbox.checked;
         if (internalView.renderer) {
-          internalView.renderer.setGraphState({ highlightCoupled: checkbox.checked });
+          internalView.renderer.setGraphState({ highlightFlagged: checkbox.checked });
           internalView.renderer.refresh({ skipIndexation: true });
         }
         renderLegend();
@@ -694,7 +703,419 @@
     },
   });
 
-  const views = { internal: internalView, external: externalView };
+  // ---------------------------------------------------------------- components view
+
+  /** Atomic design layers, top to bottom, with their fixed palette slots. */
+  const LAYERS = [
+    { key: "route", name: "Routes", slot: 1 },
+    { key: "page", name: "Pages & screens", slot: 2 },
+    { key: "template", name: "Templates", slot: 3 },
+    { key: "organism", name: "Organisms", slot: 4 },
+    { key: "molecule", name: "Molecules", slot: 5 },
+    { key: "atom", name: "Atoms", slot: 6 },
+  ];
+  const UNLAYERED = { key: null, name: "Outside the layers", slot: 0 };
+  /** Layout spacing, in graph units: between nodes, between area columns, between bands. */
+  const COMPONENT_SPACING = { node: 1, column: 1.6, band: 2.4, margin: 5 };
+
+  function layerOf(key) {
+    return LAYERS.find((layer) => layer.key === key) || UNLAYERED;
+  }
+
+  function areaLabel(area) {
+    return area ? baseName(area) : "./";
+  }
+
+  /**
+   * The longest chain of renders below each node, among `members`: 0 for a
+   * file rendering no component of the tree. Cycles count once.
+   */
+  function renderDepths(graph, members) {
+    const depths = new Map();
+    const visiting = new Set();
+    const depthOf = (node) => {
+      if (depths.has(node)) return depths.get(node);
+      if (visiting.has(node)) return 0;
+      visiting.add(node);
+      let depth = 0;
+      graph.forEachOutNeighbor(node, (target) => {
+        if (members.has(target)) depth = Math.max(depth, depthOf(target) + 1);
+      });
+      visiting.delete(node);
+      depths.set(node, depth);
+      return depth;
+    };
+    for (const node of members) depthOf(node);
+    return depths;
+  }
+
+  /**
+   * Bands of nodes, top to bottom: the atomic layers present, with files
+   * outside them last. A tree without layer folders is banded by render
+   * depth instead, routes still on top.
+   */
+  function componentBands(graph) {
+    const layered = graph.someNode((node, attributes) => attributes.layer !== null && attributes.layer !== "route");
+    const bands = [];
+    if (layered) {
+      for (const layer of [...LAYERS, UNLAYERED]) {
+        const members = graph.filterNodes((node, attributes) => attributes.layer === layer.key);
+        if (members.length > 0) bands.push({ name: layer.name, members });
+      }
+      return { layered, bands };
+    }
+    const routes = graph.filterNodes((node, attributes) => attributes.layer === "route");
+    if (routes.length > 0) bands.push({ name: "Routes", members: routes });
+    const others = new Set(graph.filterNodes((node, attributes) => attributes.layer !== "route"));
+    const depths = renderDepths(graph, others);
+    const deepest = Math.max(-1, ...depths.values());
+    for (let depth = deepest; depth >= 0; depth -= 1) {
+      const members = Array.from(others).filter((node) => depths.get(node) === depth);
+      if (members.length === 0) continue;
+      const name = depth === 0 ? "Render no component" : `${depth} ${depth === 1 ? "level" : "levels"} of components below`;
+      bands.push({ name, members });
+    }
+    return { layered, bands };
+  }
+
+  /**
+   * Lays the bands out as a grid: one row of cells per band, one column per
+   * area (the `column` attribute), so a feature's organisms sit above its
+   * molecules and atoms. Areas
+   * go from the highest layer they reach to the lowest, and among equals the
+   * most shared (rendered from the most other areas) to the right, where a
+   * design system ends up. Within a cell, nodes move towards the files they
+   * render and are rendered by, over a few sweeps.
+   */
+  function layOutComponents(graph, bands) {
+    const bandOfNode = new Map();
+    bands.forEach((band, index) => band.members.forEach((node) => bandOfNode.set(node, index)));
+    const areas = new Map();
+    graph.forEachNode((node, attributes) => {
+      if (!areas.has(attributes.column)) areas.set(attributes.column, { name: attributes.column, top: Infinity, renderedFrom: new Set() });
+      const area = areas.get(attributes.column);
+      area.top = Math.min(area.top, bandOfNode.get(node));
+    });
+    graph.forEachEdge((edge, attributes, source, target, sourceAttributes, targetAttributes) => {
+      if (sourceAttributes.column !== targetAttributes.column) areas.get(targetAttributes.column).renderedFrom.add(sourceAttributes.column);
+    });
+    const orderedAreas = Array.from(areas.values()).sort(
+      (first, second) =>
+        first.top - second.top || first.renderedFrom.size - second.renderedFrom.size || first.name.localeCompare(second.name),
+    );
+
+    // cells[band][area] = nodes, and each area's width in nodes.
+    const cells = bands.map(() => new Map());
+    graph.forEachNode((node, attributes) => {
+      const row = cells[bandOfNode.get(node)];
+      if (!row.has(attributes.column)) row.set(attributes.column, []);
+      row.get(attributes.column).push(node);
+    });
+    for (const row of cells) for (const members of row.values()) members.sort((first, second) => first.localeCompare(second));
+    const columns = [];
+    // A margin on the left for the band names.
+    let left = COMPONENT_SPACING.margin;
+    for (const area of orderedAreas) {
+      const largest = Math.max(...cells.map((row) => (row.get(area.name) || []).length));
+      // Cells are wider than tall, the more so the more bands there are, so
+      // that the grid keeps the proportions of a screen.
+      const perRow = Math.max(1, Math.ceil(Math.sqrt(largest) * Math.max(1.4, bands.length / 4)));
+      const width = Math.min(largest, perRow);
+      columns.push({ area: area.name, left, width, perRow });
+      left += width * COMPONENT_SPACING.node + COMPONENT_SPACING.column;
+    }
+    const bandRows = cells.map((row) =>
+      Math.max(1, ...columns.map((column) => Math.ceil((row.get(column.area) || []).length / column.perRow))),
+    );
+    const bandTops = [];
+    let top = 0;
+    bandRows.forEach((rows) => {
+      bandTops.push(top);
+      top += rows * COMPONENT_SPACING.node + COMPONENT_SPACING.band;
+    });
+
+    const place = () => {
+      cells.forEach((row, band) => {
+        for (const column of columns) {
+          const members = row.get(column.area) || [];
+          const width = Math.min(members.length, column.perRow);
+          const offset = column.left + ((column.width - width) * COMPONENT_SPACING.node) / 2;
+          members.forEach((node, index) => {
+            graph.mergeNodeAttributes(node, {
+              x: offset + (index % column.perRow) * COMPONENT_SPACING.node,
+              // Sigma draws y upwards: the first band on top.
+              y: -(bandTops[band] + Math.floor(index / column.perRow) * COMPONENT_SPACING.node),
+            });
+          });
+        }
+      });
+    };
+    place();
+    for (let sweep = 0; sweep < 4; sweep += 1) {
+      for (const row of cells) {
+        for (const members of row.values()) {
+          const pull = new Map(
+            members.map((node) => {
+              const neighbours = graph.neighbors(node);
+              const x = neighbours.length === 0
+                ? graph.getNodeAttribute(node, "x")
+                : neighbours.reduce((total, other) => total + graph.getNodeAttribute(other, "x"), 0) / neighbours.length;
+              return [node, x];
+            }),
+          );
+          members.sort((first, second) => pull.get(first) - pull.get(second) || first.localeCompare(second));
+        }
+      }
+      place();
+    }
+    return {
+      bands: bands.map((band, index) => ({
+        name: band.name,
+        count: band.members.length,
+        top: -bandTops[index],
+        bottom: -(bandTops[index] + (bandRows[index] - 1) * COMPONENT_SPACING.node),
+      })),
+      columns: columns.map((column) => ({
+        area: column.area,
+        center: column.left + ((column.width - 1) * COMPONENT_SPACING.node) / 2,
+        width: column.width,
+        // The top of the first band holding the area.
+        top: -bandTops[cells.findIndex((row) => row.has(column.area))],
+      })),
+      left: 0,
+    };
+  }
+
+  function buildComponentGraph(data) {
+    const graph = new DirectedGraph();
+    const names = data.nodes.map((node) => node.name);
+    data.nodes.forEach((node) => {
+      graph.addNode(node.name, {
+        x: 0,
+        y: 0,
+        label: fileLabel(node.name),
+        path: node.name,
+        layer: node.layer,
+        area: node.area,
+        components: node.components,
+        flagged: false,
+      });
+    });
+    data.edges.forEach((edge) => {
+      graph.addDirectedEdge(names[edge.source], names[edge.target], {
+        usageCount: edge.usage_count,
+        components: edge.components,
+        flagged: edge.upward,
+        size: Math.min(1 + 0.5 * Math.log2(edge.usage_count), 3),
+      });
+      if (edge.upward) {
+        graph.setNodeAttribute(names[edge.source], "flagged", true);
+        graph.setNodeAttribute(names[edge.target], "flagged", true);
+      }
+    });
+    graph.forEachNode((node) => {
+      graph.setNodeAttribute(node, "size", Math.min(4 + 1.6 * Math.sqrt(graph.inDegree(node)), 14));
+    });
+
+    const { layered, bands } = componentBands(graph);
+    // Without layer folders, areas are mere directories, often hundreds:
+    // columns follow the directory groups the internal view colours by.
+    const groups = layered ? null : directoryGroups(graph.nodes());
+    graph.forEachNode((node, attributes) => {
+      graph.setNodeAttribute(node, "column", layered ? attributes.area : groups.get(node));
+    });
+    const layout = layOutComponents(graph, bands);
+    const areaOfNode = new Map(
+      graph.mapNodes((node, attributes) => [node, layered ? areaLabel(attributes.column) : attributes.column]),
+    );
+    const areas = assignSlots(areaOfNode);
+    graph.forEachNode((node, attributes) => {
+      graph.mergeNodeAttributes(node, {
+        layerSlot: layerOf(attributes.layer).slot,
+        areaName: areaOfNode.get(node),
+        areaSlot: areas.slotOfGroup.get(areaOfNode.get(node)),
+      });
+    });
+    const upwardCount = data.edges.filter((edge) => edge.upward).length;
+    return { graph, layered, layout, areas, upwardCount };
+  }
+
+  const componentBuilt = buildComponentGraph(reportData.components);
+  const componentState = { colorBy: "layer", highlightUpward: false };
+  const componentContainer = document.getElementById("view-components");
+  const gridLabels = createElement("div", "grid-labels");
+  gridLabels.setAttribute("aria-hidden", "true");
+
+  /** Band names on the left edge, area names above their columns, following the camera. */
+  function placeGridLabels(view) {
+    const renderer = view.renderer;
+    if (!renderer || view.container.hidden) return;
+    const { layout } = componentBuilt;
+    if (!gridLabels.isConnected) {
+      gridLabels.replaceChildren();
+      for (const band of layout.bands) gridLabels.append(createElement("span", "grid-label band-label", band.name));
+      for (const column of layout.columns) {
+        const name = componentBuilt.layered ? areaLabel(column.area) : column.area;
+        gridLabels.append(createElement("span", "grid-label column-label", name));
+      }
+      view.container.append(gridLabels);
+    }
+    const labels = gridLabels.children;
+    const height = view.container.clientHeight;
+    layout.bands.forEach((band, index) => {
+      const top = renderer.graphToViewport({ x: layout.left, y: band.top }).y;
+      const bottom = renderer.graphToViewport({ x: layout.left, y: band.bottom }).y;
+      const middle = (top + bottom) / 2;
+      const label = labels[index];
+      label.style.transform = `translate(16px, ${Math.round(middle)}px) translateY(-50%)`;
+      label.hidden = middle < 0 || middle > height;
+    });
+    const unit = Math.abs(
+      renderer.graphToViewport({ x: 1, y: 0 }).x - renderer.graphToViewport({ x: 0, y: 0 }).x,
+    );
+    layout.columns.forEach((column, index) => {
+      const point = renderer.graphToViewport({ x: column.center, y: column.top + COMPONENT_SPACING.band / 2 });
+      const label = labels[layout.bands.length + index];
+      label.style.transform = `translate(${Math.round(point.x)}px, ${Math.round(point.y)}px) translate(-50%, -50%)`;
+      label.hidden = unit * (column.width + COMPONENT_SPACING.column) < 36;
+    });
+  }
+
+  function componentNames(names, count) {
+    const shown = names.slice(0, 3).join(", ");
+    const more = names.length > 3 ? ` +${names.length - 3}` : "";
+    return `${shown}${more} ×${count}`;
+  }
+
+  const componentView = createView("components", componentContainer, componentBuilt, {
+    directed: true,
+    fixedLayout: true,
+    showFlaggedEdges: true,
+    emptyMessage: ["No UI components", "No file of this tree defines or renders a JSX or Svelte component."],
+    searchPlaceholder: "Search components",
+    searchValue: (node, attributes) => attributes.path,
+    searchLabel: () => null,
+    mounted(view) {
+      view.renderer.on("afterRender", () => placeGridLabels(view));
+    },
+    nodeColor(attributes, state, graphState) {
+      if (graphState.highlightFlagged && !graphState.hasFocus) {
+        return attributes.flagged ? tokens.critical : tokens.nodeDimmed;
+      }
+      if (graphState.hasFocus && !state.isFocused) return tokens.nodeDimmed;
+      return tokens.series[componentState.colorBy === "layer" ? attributes.layerSlot : attributes.areaSlot];
+    },
+    statistics() {
+      const graph = componentBuilt.graph;
+      return [
+        formatCount(graph.order, "component file"),
+        formatCount(graph.size, "render link"),
+        formatCount(componentBuilt.upwardCount, "upward render"),
+        formatCount(componentBuilt.layout.columns.length, "area"),
+      ].join(" · ");
+    },
+    renderLegend() {
+      const colorBy = createElement("div");
+      colorBy.append(createElement("span", "control-label", "Colour by"));
+      const segmented = createElement("div", "segmented");
+      segmented.setAttribute("role", "group");
+      segmented.setAttribute("aria-label", "Colour by");
+      for (const [value, label] of [
+        ["layer", "Layer"],
+        ["area", "Area"],
+      ]) {
+        const button = createElement("button", "", label);
+        button.type = "button";
+        button.setAttribute("aria-pressed", String(componentState.colorBy === value));
+        button.addEventListener("click", () => {
+          componentState.colorBy = value;
+          renderLegend();
+          if (componentView.renderer) componentView.renderer.refresh({ skipIndexation: true });
+          renderPanel(componentView);
+        });
+        segmented.append(button);
+      }
+      colorBy.append(segmented);
+
+      const toggle = createElement("label", "switch");
+      toggle.append(createElement("span", "", `Upward renders only (${componentBuilt.upwardCount.toLocaleString("en")})`));
+      const checkbox = createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = componentState.highlightUpward;
+      checkbox.disabled = componentBuilt.upwardCount === 0;
+      checkbox.addEventListener("change", () => {
+        componentState.highlightUpward = checkbox.checked;
+        if (componentView.renderer) {
+          componentView.renderer.setGraphState({ highlightFlagged: checkbox.checked });
+          componentView.renderer.refresh({ skipIndexation: true });
+        }
+        renderLegend();
+      });
+      toggle.append(checkbox);
+      elements.legendControls.append(colorBy, toggle);
+
+      if (componentState.colorBy === "layer") {
+        const counts = new Map();
+        componentBuilt.graph.forEachNode((node, attributes) => {
+          const layer = layerOf(attributes.layer);
+          counts.set(layer, (counts.get(layer) || 0) + 1);
+        });
+        for (const layer of [...LAYERS, UNLAYERED]) {
+          if (counts.has(layer)) appendLegendRow({ swatch: createSwatch(layer.slot), name: layer.name, count: counts.get(layer) });
+        }
+      } else {
+        for (const row of componentBuilt.areas.legend) appendLegendRow({ swatch: createSwatch(row.slot), name: row.name, count: row.count });
+      }
+      appendLegendRow({
+        swatch: createSwatchFromColor("var(--graph-critical)"),
+        name: "Renders a higher layer",
+        count: componentBuilt.upwardCount,
+      });
+      appendLegendNote(
+        componentBuilt.layered
+          ? "Layers come from folders (atoms, molecules, organisms, templates or layouts, pages or screens or views); columns are the areas holding them. Arrows go from a file to the components it renders. Size: files rendering it. Tests and stories are left out."
+          : "No atomic design folders: files are banded by how many levels of components they render below them, and columns are directory groups. Arrows go from a file to the components it renders. Size: files rendering it. Tests and stories are left out.",
+      );
+    },
+    describe(node) {
+      const graph = componentBuilt.graph;
+      const attributes = graph.getNodeAttributes(node);
+      const layer = layerOf(attributes.layer);
+      const badges = [
+        { swatch: layer.slot, text: layer.name },
+        { swatch: attributes.areaSlot, text: attributes.area || "./" },
+      ];
+      const upward = graph.filterOutEdges(node, (edge, edgeAttributes) => edgeAttributes.flagged).length;
+      if (upward > 0) badges.push({ critical: true, text: "Renders a higher layer" });
+      if (graph.filterInEdges(node, (edge, edgeAttributes) => edgeAttributes.flagged).length > 0) {
+        badges.push({ critical: true, text: "Rendered by a lower layer" });
+      }
+      if (graph.inDegree(node) === 0 && attributes.layer !== "route") badges.push({ text: "Never rendered" });
+      const describeEdge = (edgeAttributes, other) => ({
+        node: other,
+        name: graph.getNodeAttribute(other, "path"),
+        detail: componentNames(edgeAttributes.components, edgeAttributes.usageCount),
+        critical: edgeAttributes.flagged,
+      });
+      const renders = graph.mapOutEdges(node, (edge, edgeAttributes, source, target) => describeEdge(edgeAttributes, target));
+      const renderedBy = graph.mapInEdges(node, (edge, edgeAttributes, source) => describeEdge(edgeAttributes, source));
+      const sections = [
+        { title: `Renders · ${renders.length}`, mark: "var(--graph-outgoing)", items: renders, empty: "Renders no component of the tree." },
+        { title: `Rendered by · ${renderedBy.length}`, mark: "var(--graph-incoming)", items: renderedBy, empty: "No file of the tree renders it." },
+      ];
+      if (attributes.components.length > 0) {
+        sections.unshift({
+          title: `Defines · ${attributes.components.length}`,
+          mark: "var(--graph-node)",
+          items: attributes.components.map((name) => ({ name, detail: "" })),
+          empty: "",
+        });
+      }
+      return { title: attributes.label, path: attributes.path, badges, sections };
+    },
+  });
+
+  const views = { internal: internalView, external: externalView, components: componentView };
   let activeView = internalView;
 
   // ---------------------------------------------------------------- legend
@@ -769,7 +1190,12 @@
           .sort((first, second) => first.name.localeCompare(second.name))
           .forEach((item) => {
             const entry = createElement("li");
-            const button = createElement("button", "link");
+            if (item.node === undefined) {
+              entry.append(createElement("span", "link link-static", item.name));
+              list.append(entry);
+              return;
+            }
+            const button = createElement("button", `link${item.critical ? " critical" : ""}`);
             button.type = "button";
             button.title = item.name;
             const name = createElement("span", "link-name");
@@ -879,7 +1305,7 @@
   }
 
   elements.animateLayout.addEventListener("click", () => {
-    if (!activeView.renderer) return;
+    if (!activeView.renderer || activeView.fixedLayout) return;
     const running = Boolean(activeView.layout && activeView.layout.isRunning());
     setLayoutRunning(activeView, !running);
   });
@@ -932,8 +1358,9 @@
     elements.statistics.textContent = next.statistics();
     elements.search.value = "";
     elements.search.removeAttribute("aria-invalid");
-    elements.search.placeholder = name === "internal" ? "Search files" : "Search files and packages";
+    elements.search.placeholder = next.searchPlaceholder || (name === "internal" ? "Search files" : "Search files and packages");
     elements.animateLayout.setAttribute("aria-pressed", String(Boolean(next.layout && next.layout.isRunning())));
+    elements.animateLayout.disabled = Boolean(next.fixedLayout);
     renderSearchOptions();
     renderLegend();
     renderPanel(next);

@@ -1,10 +1,11 @@
 //! The interactive HTML report: one self-contained page drawing the internal
-//! file graph and the external package graph with sigma.js.
+//! file graph, the external package graph and the UI component graph with
+//! sigma.js.
 //!
 //! Every asset is compiled into the binary and inlined into the page, so the
 //! report opens offline, from a CI artifact or an email attachment alike.
 
-use rusty_bob::{DependencyGraph, ExternalGraph};
+use rusty_bob::{ComponentGraph, DependencyGraph, ExternalGraph};
 use serde::Serialize;
 
 const TEMPLATE: &str = include_str!("../assets/report/template.html");
@@ -22,16 +23,23 @@ struct ReportData<'a> {
     title: &'a str,
     internal: &'a DependencyGraph,
     external: &'a ExternalGraph,
+    components: &'a ComponentGraph,
 }
 
 /// The report page for the repository named `title`.
 ///
 /// The output depends only on its inputs: no timestamp, no absolute path.
-pub fn render(title: &str, internal: &DependencyGraph, external: &ExternalGraph) -> String {
+pub fn render(
+    title: &str,
+    internal: &DependencyGraph,
+    external: &ExternalGraph,
+    components: &ComponentGraph,
+) -> String {
     let data = ReportData {
         title,
         internal,
         external,
+        components,
     };
     let data = serde_json::to_string(&data).expect("graphs serialize to JSON");
     let escaped_title = escape_html(title);
@@ -126,7 +134,10 @@ fn escape_script(script: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use rusty_bob::{Dependency, DependencyKind, ExternalImport, dependency_graph, external_graph};
+    use rusty_bob::{
+        ComponentEdge, ComponentNode, Dependency, DependencyKind, ExternalImport, Layer,
+        dependency_graph, external_graph,
+    };
 
     use super::*;
 
@@ -144,7 +155,26 @@ mod tests {
             }],
             0,
         );
-        render("<repository>", &internal, &external)
+        let node = |name: &str, layer| ComponentNode {
+            name: name.to_owned(),
+            layer,
+            area: "src".to_owned(),
+            components: Vec::new(),
+        };
+        let components = ComponentGraph {
+            nodes: vec![
+                node("src/atoms/Button.svelte", Some(Layer::Atom)),
+                node("src/Logo.svelte", None),
+            ],
+            edges: vec![ComponentEdge {
+                source: 0,
+                target: 1,
+                usage_count: 2,
+                components: vec!["Logo".to_owned()],
+                upward: false,
+            }],
+        };
+        render("<repository>", &internal, &external, &components)
     }
 
     #[test]
@@ -161,6 +191,9 @@ mod tests {
         assert!(report.contains("&lt;repository&gt; · dependency graph"));
         assert!(report.contains("\"name\":\"main.rs\""));
         assert!(report.contains("\"name\":\"serde\",\"kind\":\"package\""));
+        assert!(report.contains("\"name\":\"src/atoms/Button.svelte\",\"layer\":\"atom\""));
+        assert!(report.contains("\"layer\":null"));
+        assert!(report.contains("id=\"view-components\""));
     }
 
     #[test]
