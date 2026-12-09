@@ -19,6 +19,10 @@
         name = "rusty-bob";
         src = ./.;
 
+        # Dev shell only: Node.js to check and run the HTML report's script
+        # (rusty-bob-cli/assets/report/report.js) outside a browser.
+        extra = [ lib.pkgs.nodejs ];
+
         pname = "rusty-bob";
         version = workspace.package.version;
 
