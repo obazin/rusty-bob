@@ -84,9 +84,9 @@ pub fn typing_report(resolution: &Resolution, analyses: &[FileAnalysis]) -> Typi
             .iter()
             .map(|typing| typing.weak_slots.iter().filter(|slot| slot.public).count())
             .sum(),
-        weak_share: (slot_count > 0).then(|| weak_slot_count as f64 / slot_count as f64),
+        weak_share: (slot_count > 0).then_some(weak_slot_count as f64 / slot_count as f64),
         consumed_weak_share: (consumed_slots > 0)
-            .then(|| consumed_weak_slots as f64 / consumed_slots as f64),
+            .then_some(consumed_weak_slots as f64 / consumed_slots as f64),
         escape_hatch_count: typed.iter().map(|typing| typing.escape_hatches.len()).sum(),
         files_by_penalty: files,
     }
